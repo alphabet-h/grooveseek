@@ -254,7 +254,7 @@ fn parse_xlsx_bytes_capped(
 ///    chunk は 1 本で、見出しは `Sheet: Alpha, Beta` のように workbook の順で名前を `", "` で
 ///    並べる ([`shared_part_label`]。[`SHARED_PART_LABEL_MAX_BYTES`] を超える分は
 ///    `", and N more"`)。どの名前で探しても同じ text に当たる。sheet から entry への解決は
-///    [`resolve_sheet_parts`] が calamine 0.38.0 の規則を写して行う。**写しは重複の判定にしか
+///    [`resolve_sheet_parts`] が calamine 0.41.0 の規則を写して行う。**写しは重複の判定にしか
 ///    使わない**: 解決できなければ全シートを読み、写しが calamine とずれても下の上限が文書を
 ///    縛る (上限の正しさは写しに依らない)。
 ///
@@ -274,8 +274,9 @@ fn parse_xlsx_bytes_capped(
 ///   1 つも含まない part ならその part 全体) の途中では時間を見られない (前後では見る)。
 ///   `Xlsx::new` の確保について preflight が縛るのは 3 つだけ (kuriya 706): styles の `<xf>` ごとの
 ///   font 名と表示形式の複製 ([`StylesTally`])、workbook の `<sheet>` ごとの part の path の複製
-///   ([`SheetsTally`]) (どちらも入力の大きさに比例しない)、上限なしで鎖を辿る compound file の
-///   reader (calamine に渡さない、[`refuse_what_calamine_would_read_as_a_compound_file`])。それ
+///   ([`SheetsTally`]) (どちらも入力の大きさに比例しない)、compound file の magic で始まる bytes
+///   (calamine に渡さない。0.41.0 は `cfb` crate が鎖を縛るので二重の守り、
+///   [`refuse_what_calamine_would_read_as_a_compound_file`])。それ
 ///   以外 (共有文字列の `Vec<String>`、定義名、relationship の表、quick-xml の要素名の stack) は
 ///   入力に比例して増え、preflight が縛る展開量 (`[index].max_decompressed_size`) の定数倍まで
 ///   届きうる (review の見積もりで 5〜12 倍、推定。実測していない)
@@ -322,22 +323,28 @@ fn cause_of_unopenable_xlsx(e: &calamine::XlsxError, bytes: &[u8]) -> ParseCause
 /// (kuriya 706) calamine に渡す前に、zip でない bytes と、CFB (OLE2 compound file) の magic で
 /// 始まる bytes を拒否する。
 ///
-/// calamine 0.38.0 の `Xlsx::new` は zip を開く前に `check_for_password_protected` で必ず
-/// `Cfb::new` を走らせる (`src/xlsx/mod.rs:2792`、`:3193-3204`)。`Cfb::new` は directory の鎖を
-/// 長さの上限なしで辿り (`src/cfb.rs:138` の `get_chain(.., usize::MAX)`)、`get_chain`
-/// (`:328-347`) は訪れた sector を覚えないので、FAT で自分を指す sector が 1 つあれば鎖を
-/// 伸ばし続けて確保に失敗し、process ごと abort する (1,024 B の file で再現した)。`Cfb::new` が
-/// 動くのは magic で始まる bytes だけ (`Header::from_reader` が最初の 8 bytes を見る) なので、
-/// それを calamine に渡さなければこの経路は閉じる。magic の付いた bytes の末尾に zip を足した
-/// file も zip としては開けるので、zip かどうかより先に magic を見る。zip でない bytes は
-/// calamine に渡しても `ZipArchive::new` で開けないだけなので、calamine を呼ばずに同じ理由で返す。
+/// calamine 0.41.0 の `Xlsx::new` は zip を開く前に `check_for_password_protected` を必ず走らせる
+/// (`src/xlsx/mod.rs:2543`)。0.39.0 以降 calamine は自前の `Cfb::new` をやめ、`cfb` crate の
+/// `cfb::CompoundFile::open` を呼ぶ (`src/xlsx/mod.rs:17` の import、`:2980-2982`)。`cfb` 0.17.0 は
+/// FAT の鎖を縛る: `Chain::new` は鎖が始点の sector に戻ると `Err`
+/// (`Chain contained duplicate sector id N`、`src/internal/chain.rs:24-33`) にし、`Allocator` も
+/// 一度通った sector をもう一度指す鎖をそこで打ち切る (`src/internal/alloc.rs:166-195`)。どちらでも
+/// 鎖は上限なく伸びないので、0.38.0 の `Cfb::new` が自分を指す sector を延々と辿って確保に失敗し
+/// process ごと abort していた挙動 (1,024 B の file で再現した) は無くなった (ピークは数 KB 級)。
+/// しかも `check_for_password_protected` はその `Err` を握り潰す (`if let Ok(cfb)`、`:2981`) ので、
+/// 細工された compound file は `cfb` crate の側で既に止まっている。この拒否はもう安全のための
+/// 唯一の守りではなく **二重の守り (defence-in-depth)**: magic で始まる bytes を calamine に
+/// 渡さなければ、将来 calamine が別の compound file reader に戻っても、また `cfb` が緩んでも、
+/// この経路は閉じたままになる。`cfb::CompoundFile::open` が読むのは magic で始まる bytes だけ
+/// (`Header` が最初の 8 bytes を見る) なので、magic の付いた bytes の末尾に zip を足した file も
+/// zip としては開けるぶん、zip かどうかより先に magic を見る。zip でない bytes は calamine に
+/// 渡しても `ZipArchive::new` で開けないだけなので、calamine を呼ばずに同じ理由で返す。
 ///
 /// 理由の語彙は calamine を呼んでいた時と同じ [`super::ooxml::cause_of_unopenable_ooxml`]
 /// (UTF-16LE の `EncryptedPackage` を含む compound file は [`ParseCause::Encrypted`]、それ以外は
-/// [`ParseCause::CorruptOrUnsupported`])。calamine の `Password` (`has_directory("EncryptedPackage")`)
-/// はこの名前を directory に持つ compound file にしか出ず、その bytes は必ず名前を含むので、
-/// 判定は calamine を通していた時の上位集合になる。違いは、0.38.0 が大文字小文字を無視して
-/// 照合する (`src/cfb.rs:174-178`) 名前の綴り違いだけ (sniff は `EncryptedPackage` の綴りで探す)。
+/// [`ParseCause::CorruptOrUnsupported`])。calamine の `Password` (`cfb.exists("EncryptedPackage")`、
+/// `src/xlsx/mod.rs:2982`) はこの名前を directory に持つ compound file にしか出ず、その bytes は
+/// 必ず名前を含むので、判定は calamine を通していた時の上位集合になる。
 fn refuse_what_calamine_would_read_as_a_compound_file(bytes: &[u8], path_hint: &str) -> Result<()> {
     let reason = if bytes.starts_with(&super::ooxml::CFB_MAGIC) {
         "a compound file (OLE2), which is not opened".to_string()
@@ -666,13 +673,13 @@ fn shared_part_label(name: &str, aliases: &[&str]) -> String {
     label
 }
 
-/// workbook の `<sheet>` を 1 枚ずつ、calamine 0.38.0 がそのシートで開く zip entry の index に
+/// workbook の `<sheet>` を 1 枚ずつ、calamine 0.41.0 がそのシートで開く zip entry の index に
 /// 解決する。戻り値は `calamine_names` (= `Xlsx::sheet_names()`) と同じ並びで、entry が無い
 /// シートは `None`。**重複除去にしか使わない** ([`parse_xlsx_bytes_limited`]): calamine は
 /// sheet から part への path を公開しない (`Xlsx::sheets` は private、公開の `Sheet` は
 /// name / typ / visible だけ) ので、規則を写すしかない。
 ///
-/// 写した規則 (calamine 0.38.0 の `src/xlsx/mod.rs` と `src/utils.rs`。0.37.0 からの違いは
+/// 写した規則 (calamine 0.41.0 の `src/xlsx/mod.rs` と `src/utils.rs`。0.37.0 からの違いは
 /// workbook part の名前を `Target` から取ることだけ):
 ///
 /// - zip の entry 名は `\` を `/` にして ASCII 小文字にした名前で引く (無ければ path そのまま)。
@@ -734,7 +741,7 @@ fn resolve_sheet_parts_until(
     }
     let entry_name = |path: &str| -> String {
         cache
-            .get(&path.to_ascii_lowercase())
+            .get(&path.replace('\\', "/").to_ascii_lowercase())
             .cloned()
             .unwrap_or_else(|| path.to_string())
     };
@@ -765,7 +772,7 @@ fn resolve_sheet_parts_until(
         },
     )?;
     let target = document_target?;
-    // calamine 0.38.0 (tafia/calamine#753): the target splits at its last `/` into the
+    // calamine 0.41.0 (tafia/calamine#753): the target splits at its last `/` into the
     // directory (xl_path, leading `/` stripped) and the workbook part's file name, which
     // stays `workbook.xml` when the target ends in `/`.
     let (dir, file) = match target.rfind('/') {
@@ -956,12 +963,14 @@ fn flush_xlsx_row(text: &mut String, row_cells: &[String]) {
 /// pre-check は **`Xls::new()` より前**にしか置けない: この関数に到達した時点で
 /// 確保は完了しており、`Xls` は `ReaderRef` 未実装なので clone も避けられない。
 ///
-/// (kuriya 706) `.xls` を有効に戻すには、密な格子の確保に加えて、compound file の FAT 鎖の
-/// 歩数も縛る必要がある (calamine 側の修正か、自前で CFB の header と FAT を検査する)。
-/// calamine 0.38.0 の `Xls::new` も `Cfb::new` を通り (`src/xls.rs:177`)、directory の鎖を
-/// `get_chain(.., usize::MAX)` で上限なしに辿る (`src/cfb.rs:138`)。`.xls` はどれも CFB の magic
-/// で始まるので、`.xlsx` で使う magic の拒否
-/// ([`refuse_what_calamine_would_read_as_a_compound_file`]) では守れない。
+/// (kuriya 706) `.xls` を有効に戻すときに縛る必要があるのは、密な格子の確保 (上の表) だけに
+/// なった。compound file の FAT 鎖は、0.41.0 では `.xls` も `.xlsx` と同じく `cfb` crate の
+/// `cfb::CompoundFile::open` (`src/xls.rs:272`) を通り、鎖が始点に戻れば `Err`、revisit した
+/// sector はそこで打ち切る (`cfb` 0.17.0 `src/internal/chain.rs:24-33`、`src/internal/alloc.rs:166-195`)
+/// ので上限付きで辿られる。0.38.0 の自前 `Cfb::new` が `get_chain(.., usize::MAX)` で上限なしに
+/// 辿って process ごと abort していた問題は解消済み。`.xls` はどれも CFB の magic で始まるので、
+/// `.xlsx` で使う magic の拒否 ([`refuse_what_calamine_would_read_as_a_compound_file`]) は
+/// `.xls` には流用できない (全 `.xls` を弾いてしまう)。
 fn parse_xls_bytes_capped(
     bytes: &[u8],
     path_hint: &str,
@@ -1086,7 +1095,7 @@ fn preflight_xlsx_decompression_budget_capped(
 /// embedding (数百 ms 〜) に比べれば無視できる。
 ///
 /// `zip` crate は calamine と **同一インスタンス** (`cargo tree` で
-/// `zip v9.0.5` を共有、feature unification 済) なので、「我々が展開でき
+/// `zip v9.1.2` を共有、feature unification 済) なので、「我々が展開でき
 /// ない圧縮方式を calamine だけが展開できる」という抜け道は無い。
 ///
 /// **なぜ「全 entry」なのか — 対象を name で絞る方式は 3 回破られた**:
@@ -1127,7 +1136,7 @@ fn preflight_xlsx_decompression_budget_capped(
 /// cap に依らないので、`[index].max_decompressed_size` を上げる案内は付けない。
 ///
 /// (kuriya 706) 名前が `styles.xml` で終わる entry ([`is_styles_part_candidate`]) は、budget の
-/// 判定を通った後にもう 1 回展開して [`StylesTally`] を数え、calamine 0.38.0 の `read_styles` が
+/// 判定を通った後にもう 1 回展開して [`StylesTally`] を数え、calamine 0.41.0 の `read_styles` が
 /// `Xlsx::new` の中で確保しうる量の上界が `cap` を超えれば `Err` にする (`<xf>` ごとに font 名と
 /// 表示形式を複製するので、確保が part の大きさに比例しない)。この拒否は cap に比べるので、
 /// `"unlimited"` では掛からない (他の展開量の守りと同じ)。同じく全 entry をもう 1 回展開して
@@ -1137,8 +1146,8 @@ fn preflight_xlsx_decompression_budget_capped(
 ///
 /// zip として開けない場合は対象外として `Ok(())` を返す (展開する物が無い)。そうした bytes
 /// (と CFB の magic で始まる bytes) は、この後 calamine を呼ぶ前に
-/// [`refuse_what_calamine_would_read_as_a_compound_file`] が拒否する (kuriya 706。calamine の
-/// compound file の reader は鎖を上限なしで辿る)。
+/// [`refuse_what_calamine_would_read_as_a_compound_file`] が拒否する (kuriya 706。0.41.0 では
+/// calamine が `cfb` crate 経由で鎖を縛るので、この拒否は二重の守り)。
 ///
 /// cap を注入できる版として分離する (unit test が小さい cap で on-the-fly の
 /// 小さい fixture のまま超過分岐を突くため。`parse_workbook_bytes_capped`
@@ -1264,7 +1273,7 @@ fn preflight_xlsx_decompression_budget_timed(
                 ),
             ));
         }
-        // kuriya 706: calamine 0.38.0 の `read_styles` が `<xf>` ごとに複製する量の上界
+        // kuriya 706: calamine 0.41.0 の `read_styles` が `<xf>` ごとに複製する量の上界
         // ([`StylesTally`])。この entry は上で budget 内と分かっているので、もう 1 回展開しても
         // 展開量は cap 以内。
         if is_styles_part_candidate(&name) {
@@ -1321,31 +1330,31 @@ fn preflight_xlsx_decompression_budget_timed(
     Ok(())
 }
 
-/// calamine 0.38.0 の `read_workbook` (`Xlsx::new` の中、`src/xlsx/mod.rs:2818`) が確保しうる量を
-/// 見積もるための数 (kuriya 706)。
+/// calamine 0.41.0 の `read_workbook` (`Xlsx::new` の中で呼ばれる、`src/xlsx/mod.rs:2568`) が
+/// 確保しうる量を見積もるための数 (kuriya 706)。
 ///
-/// `read_workbook` (`src/xlsx/mod.rs:596-701`) は workbook part の `<sheet>` 1 件ごとに、`name`
-/// 属性を `decode_attr` した `String` (`:619`) とその複製 (`:662`、`Metadata::sheets` の `Sheet`) を
+/// `read_workbook` (`src/xlsx/mod.rs:629-736`) は workbook part の `<sheet>` 1 件ごとに、`name`
+/// 属性を `decode_attr` した `String` (`:652`) とその複製 (`:696`、`Metadata::sheets` の `Sheet`) を
 /// 作り、`r:id` で引いた relationship の raw な `Target` から part の path を新しい `String` にする
-/// (`:645-649`: `/` で始まれば先頭を剥いだ複製、そうでなければ `xl_path + Target`)。それを
-/// `self.sheets` に push する (`:666`)。relationship の表 (`read_relationships`、`:772-801`) は
+/// (`:678-682`: `/` で始まれば先頭を剥いだ複製、そうでなければ `xl_path + Target`)。それを
+/// `self.sheets` に push する (`:701`)。relationship の表 (`read_relationships`、`:807-836`) は
 /// `Target` を 1 回ずつしか持たないが、多数の `<sheet>` が同じ `r:id` を指せば path の複製は
 /// 「`Target` の長さ × `<sheet>` の数」に膨らむ (64 KiB の `Target` × 4096 件で 256 MiB 級)。重複
 /// 除去も件数の上限も無い。0.37.0 も同じ (`src/xlsx/mod.rs` の `read_workbook`)。
 ///
 /// 数え方は calamine の上位集合:
 /// - **全 entry を読む**。workbook part の名前は `_rels/.rels` の officeDocument の `Target` の
-///   最後の `/` の後ろで、名前の末尾で言い当てられない (0.38.0)。rels の part も xl_path も
+///   最後の `/` の後ろで、名前の末尾で言い当てられない (0.41.0)。rels の part も xl_path も
 ///   同じ。数は entry ごとに取り、part を問わず最大を使う ([`SheetsTally::absorb`]。calamine が
 ///   読むのは workbook part 1 本と rels 2 本なので、それぞれの最大で抑えれば足りる)
 /// - `<sheet>` は local name で、`<definedName>` の中でも数える (calamine は `<definedName>` の
-///   中を読み飛ばす、`:676-692`)
+///   本文を専用のループで読み、その中の `<sheet>` を sheet として扱わない、`:711-727`)
 /// - 長さは**要素のタグ全体**で抑える ([`StylesTally`] と同じ): sheet 名は `<sheet>` のタグ、
 ///   `Target` と xl_path (`_rels/.rels` の `Target` の一部) は `<Relationship>` のタグ
 /// - XML の error では、そこまでの数を使う (styles と違って拒否しない。全 entry を読むので
 ///   画像などはここで error になる)。calamine は同じ quick-xml (`quick-xml-calamine`、同じ版に
-///   固定) を同じ設定で使い、`read_workbook` のどのループも XML の error で止まる (`:682` の
-///   `?`、`:695`) ので、calamine が読むのは error の手前までで、そこまでは数えてある
+///   固定) を同じ設定で使い、`read_workbook` のどのループも XML の error で止まる (外側は `:730`、
+///   `<definedName>` の内側は `:717` の `?`) ので、calamine が読むのは error の手前までで、そこまでは数えてある
 /// - Eof まで読む (calamine の一番外のループは `</workbook>` で止まるが、内側の
 ///   `<definedName>` のループは名前の一致する閉じ tag まで読む。写すとずれる)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1430,11 +1439,12 @@ impl SheetsTally {
 
 /// calamine が styles の part として読みうる entry か (kuriya 706)。
 ///
-/// calamine 0.38.0 は `{xl_path}styles.xml` を読む (`src/xlsx/mod.rs:416`、`read_styles`)。
+/// calamine 0.41.0 は `{xl_path}styles.xml` を読む (`src/xlsx/mod.rs:449`、`read_styles`)。
 /// xl_path は `_rels/.rels` の officeDocument の `Target` の最後の `/` まで
-/// (`src/xlsx/mod.rs:335-340`)、entry は `\` を `/` にして ASCII 小文字にした名前の表で引き、
-/// 無ければ path そのままで `by_name` する (`src/utils.rs` の `build_zip_path_cache` /
-/// `cached_zip_path`)。どの経路でも、読まれる entry の名前は ASCII 小文字にすると
+/// (`src/xlsx/mod.rs:368-376`、`read_package_relationships`)、entry は `\` を `/` にして ASCII
+/// 小文字にした名前の表 (`ZipPathCache`) で引き、無ければ読まない (`src/utils.rs:533` の
+/// `ZipPathCache::new`、`:545` の `by_path`、`:558` の `normalize_zip_path`)。どの経路でも、読まれる
+/// entry の名前は ASCII 小文字にすると
 /// `styles.xml` で終わる。**xl_path を写して 1 つに絞らない**: [`resolve_sheet_parts`] の写しと
 /// 違ってここは守りの判定なので、写しがずれた時に検査した part と読まれる part が食い違う穴を
 /// 作らない (名前で言い当てて 3 回破られた preflight と同じ理由。
@@ -1450,7 +1460,7 @@ fn is_styles_part_candidate(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with("styles.xml")
 }
 
-/// calamine 0.38.0 の組み込みの表示形式 (`builtin_format_code_by_id`、`src/formats.rs:91`) の
+/// calamine 0.41.0 の組み込みの表示形式 (`builtin_format_code_by_id`、`src/formats.rs:128`) の
 /// いちばん長い文字列 (52 bytes) と `"General"` を上から抑える値。`numFmtId` が `<numFmt>` に
 /// 無い時、`<xf>` はこれを複製する。
 const BUILTIN_FORMAT_CODE_MAX_BYTES: u64 = 64;
@@ -1467,13 +1477,14 @@ const ALLOCATION_OVERHEAD_BYTES: u64 = 16;
 /// の中身は [`StylesTally::numfmt_sum`] で別に数える。
 const NUMFMT_MAP_ENTRY_BYTES: u64 = 256;
 
-/// styles の part 1 本で calamine 0.38.0 の `read_styles` (`Xlsx::new` の中で呼ばれる、
-/// `src/xlsx/mod.rs:2816`) が確保しうる量を見積もるための数 (kuriya 706)。
+/// styles の part 1 本で calamine 0.41.0 の `read_styles` (`Xlsx::new` の中で呼ばれる、
+/// `src/xlsx/mod.rs:2566`) が確保しうる量を見積もるための数 (kuriya 706)。
 ///
-/// `read_styles` (`src/xlsx/mod.rs:413-593`) は `<cellXfs>` の `<xf>` 1 件ごとに `Style`
-/// (`size_of::<calamine::Style>()` = 152 B、0.38.0) を作り、参照先の `Font` を `clone` し
-/// (`:515`。`Font::name` の `String` ごと)、`numFmtId` があれば表示形式の文字列を `clone` する
-/// (`:539-548`。`<numFmt>` の `formatCode`、無ければ組み込みの文字列)。複製は参照ごとなので、
+/// `read_styles` (`src/xlsx/mod.rs:446-627`) は `<cellXfs>` の `<xf>` 1 件ごとに `Style`
+/// (`size_of::<calamine::Style>()`。link した版から計算する。0.38.0 では 152 B) を作り、参照先の
+/// `Font` を `clone` し (`:548`。`Font::name` の `String` ごと)、`numFmtId` があれば表示形式の
+/// 文字列を `clone` する (`:569-583`。`<numFmt>` の `formatCode`、無ければ組み込みの文字列)。
+/// 複製は参照ごとなので、
 /// 長い font 名 1 つを多数の `<xf>` が指すと確保が「名前の長さ × `<xf>` の数」に膨らむ
 /// (64 KiB の名前 × 4096 件の 2,040 B の file で 256.7 MiB)。0.37.0 は `<xf>` ごとに 1 byte の
 /// `CellFormat` しか持たなかった。
@@ -1487,13 +1498,13 @@ const NUMFMT_MAP_ENTRY_BYTES: u64 = 256;
 /// 数え方はどれも calamine の上位集合:
 /// - 要素は calamine と同じ reader の設定 (空要素を start + end に展開、閉じ tag を照合しない) で
 ///   読み、**part のどこにあっても** local name で数える。calamine が `<xf>` を `Style` にするのは
-///   `<cellXfs>` の中だけ (`<cellStyleXfs>` と `<dxfs>` を読む分岐は無い、`:486-586`) だが、
+///   `<cellXfs>` の中だけ (`<cellStyleXfs>` と `<dxfs>` を読む分岐は無い、`:519-619`) だが、
 ///   それも数える
 /// - 文字列の長さは**要素のタグ全体** (名前と属性の raw bytes) で抑える。calamine が複製するのは
 ///   属性値を `decode_attr` (= `quick_xml::escape::unescape`、`src/attrs.rs:186`) したもので、
 ///   定義済みの実体と文字参照は展開しても短くなるだけなので、タグの長さを超えない。属性を
 ///   自前で読まないので、calamine の属性の読み方 (`RawAttrIter`) を写さずに済む
-/// - **Eof まで読む**。calamine が `</styleSheet>` で止まるのは一番外のループ (`:587`) だけで、
+/// - **Eof まで読む**。calamine が `</styleSheet>` で止まるのは一番外のループ (`:620`) だけで、
 ///   内側のループ (`<numFmts>` / `<fonts>` / `<fills>` / `<borders>` / `<cellXfs>` / `<xf>` の本体
 ///   と `style_parser.rs` の `parse_font` / `parse_fill` / `parse_border`) は自分の閉じ tag か Eof
 ///   でしか抜けない。reader は閉じ tag の名前を照合しないので、`<cellXfs>` の内側に置いた
@@ -1724,10 +1735,15 @@ fn count_decompressed_bytes_scanning(
 /// tafia/calamine#684)。
 ///
 /// calamine 0.37.0 / 0.38.0 は sharedStrings の `<sst uniqueCount="N">` の N をそのまま
-/// `Vec::reserve(N)` する (`src/xlsx/mod.rs` の `read_shared_strings`。0.38.0 では `:362-364`)。1 件 24 bytes なので、
-/// 1.7 KB の xlsx が `uniqueCount="100000000000"` と書くだけで 2.4 TB の確保に失敗して
-/// **プロセスが abort する** (catch できない)。preflight は全 entry の全 byte を既に読んでいる
-/// ので、そこで値を見る。
+/// `Vec::reserve(N)` していた。1 件 24 bytes なので、1.7 KB の xlsx が
+/// `uniqueCount="100000000000"` と書くだけで 2.4 TB の確保に失敗して **プロセスが abort する**
+/// (catch できない)。0.39.0 以降は `self.strings.reserve(n.min(8192))` と 8192 件で頭打ちにする
+/// (0.41.0 の `src/xlsx/mod.rs:397`、`read_shared_strings`) ので、この走査は安全のためには要らなく
+/// なった。それでも残すのは、[`crate::parser::xlsx`] の既存 test
+/// `test_xlsx_refuses_a_unique_count_that_would_abort_the_process` が拒否を固定していて、
+/// 削ると編集禁止のその test が崩れるため (将来 calamine が上限を外しても閉じたままになる
+/// 二重の守りでもある)。
+/// preflight は全 entry の全 byte を既に読んでいるので、そこで値を見る。
 ///
 /// **part を name で選ばない** ([`preflight_xlsx_decompression_budget_timed`] の「なぜ全 entry
 /// なのか」と同じ理由): calamine は sharedStrings の path を rels の xl_path から作るので、
@@ -2498,8 +2514,8 @@ mod tests {
         // (b) worksheet 自身の CRC が合わない。preflight は CRC を見ないので、これも通す。
         // その先で calamine が EOF まで読んで CRC で止まるかは calamine の読み方次第なので、
         // ここでは pin しない (止まっても、その sheet だけの skip に乗る。calamine 0.37.0 は
-        // 閉じ tag で抜けて、この sheet を読み切った。0.38.0 も `</sheetData>` で抜ける
-        // (`src/xlsx/cells_reader.rs:311`) が、0.38.0 では実測していない)。
+        // 閉じ tag で抜けて、この sheet を読み切った。0.41.0 も `</sheetData>` で抜ける
+        // (`src/xlsx/cells_reader.rs:314`) が、0.41.0 では実測していない)。
         let forged = forge_crc32(&workbook, "xl/worksheets/sheet1.xml");
         preflight_xlsx_decompression_budget_capped(&forged, "crc.xlsx", cap)
             .expect("the preflight does not check a worksheet's CRC either");
@@ -3210,6 +3226,56 @@ mod tests {
         );
     }
 
+    /// AX-03 / RUSTSEC-2026-0628 (calamine 0.38.0 -> 0.41.0): calamine 0.41.0 normalizes the
+    /// path separator to `/` when it resolves a relationship `Target` to a zip entry
+    /// (`utils.rs::normalize_zip_path`, used by `ZipPathCache`), so two `<sheet>`s whose
+    /// targets spell the one part with `/` and with `\` open the same entry and are one part.
+    /// [`resolve_sheet_parts`] normalizes the lookup the same way (the insert side always has);
+    /// without that the `\` sheet resolves to `None` and its text is emitted a second time.
+    #[test]
+    fn test_xlsx_sheets_sharing_one_part_through_slash_and_backslash_targets_are_read_once() {
+        let sheets = owned_pairs([
+            ("Slash".to_string(), "rId1".to_string()),
+            ("Backslash".to_string(), "rId2".to_string()),
+        ]);
+        let rels = owned_pairs([
+            ("rId1".to_string(), "worksheets/sheet1.xml".to_string()),
+            ("rId2".to_string(), "worksheets\\sheet1.xml".to_string()),
+        ]);
+        let bytes = make_wired_xlsx(
+            "xl/",
+            &sheets,
+            &rels,
+            &[(
+                "xl/worksheets/sheet1.xml".to_string(),
+                one_cell_worksheet("one-part"),
+            )],
+            None,
+            false,
+        );
+        // calamine lists both sheets, so the copy is checked against both names at run time.
+        let names: Vec<String> = sheets.iter().map(|(n, _)| n.clone()).collect();
+        let xlsx = calamine::Xlsx::new(Cursor::new(bytes.as_slice())).unwrap();
+        assert_eq!(xlsx.sheet_names(), names);
+        // Both the `/` and `\` targets reach the one entry: the copy returns its index twice.
+        let archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let part = archive.index_for_name("xl/worksheets/sheet1.xml");
+        assert!(part.is_some());
+        assert_eq!(
+            resolve_sheet_parts(&bytes, &names, &live_guard()).unwrap(),
+            Some(vec![part, part])
+        );
+        let doc = XlsxParser::default()
+            .parse_bytes(&bytes, "backslash.xlsx", &[])
+            .expect("parse");
+        assert_eq!(doc.chunks.len(), 1, "one part, one chunk");
+        assert_eq!(
+            doc.chunks[0].heading.as_deref(),
+            Some("Sheet: Slash, Backslash")
+        );
+        assert!(doc.chunks[0].content.contains("one-part"));
+    }
+
     /// calamine opens a sheet by name and takes the first sheet of that name, so a second
     /// sheet with the same name would read the first one's part again: it is skipped.
     #[test]
@@ -3290,7 +3356,7 @@ mod tests {
         );
     }
 
-    /// Pins the copy of calamine 0.38.0's sheet-to-entry rules in [`resolve_sheet_parts`]:
+    /// Pins the copy of calamine 0.41.0's sheet-to-entry rules in [`resolve_sheet_parts`]:
     /// a non-standard xl_path, relative / absolute / differently cased targets, and the
     /// fallback when the resolved names disagree with calamine's.
     #[test]
@@ -4091,7 +4157,7 @@ mod tests {
     use crate::parser::{ParseCause, cause_of};
 
     /// (#660, spec §9 T-P5) The synthetic compound file (CFB magic and the UTF-16LE name only) is
-    /// not a compound file calamine's `Cfb::new` can read, so `calamine::Xlsx::new` does not answer
+    /// not a compound file calamine's `cfb::CompoundFile::open` can read, so `calamine::Xlsx::new` does not answer
     /// `XlsxError::Password` for it: the cause comes from sniffing the bytes. The `Password` arm
     /// is pinned by [`calamine_password_error_is_encrypted`]; both paths give the same answer.
     #[test]
@@ -4128,14 +4194,15 @@ mod tests {
     /// file reader first (the password check), and the preflight lets bytes that are not a zip
     /// through, so a `.xlsx` holding a compound file reaches that reader. This one is the
     /// header alone (512 bytes) with the DIFAT chain starting at sector 0, which reads back as
-    /// zeros and so points at sector 0 again. calamine before 0.38.0 followed the chain without
-    /// a bound and grew the DIFAT until the allocation failed, which aborts the process (no
-    /// `catch_unwind` stops it): if this test eats memory, calamine went back below 0.38.0.
-    /// Measured on 0.37.0 with an allocator capped at 256 MiB: `memory allocation of 247463936
+    /// zeros and so points at sector 0 again. calamine 0.38.0's own `Cfb::new` followed the chain
+    /// without a bound and grew the DIFAT until the allocation failed, which aborts the process (no
+    /// `catch_unwind` stops it). Measured on 0.37.0 with an allocator capped at 256 MiB: `memory allocation of 247463936
     /// bytes failed`, no panic. The first read of sector 0 hits the end of the file and returns
     /// nothing, but the header's own DIFAT entries (zeros) keep the chain at sector 0, and from
     /// the second read on the sector comes back as 512 zero bytes.
-    /// 0.38.0 stops the chain, and the file is skipped as damaged. Since the third review of
+    /// calamine 0.39.0+ opens through the `cfb` crate instead, which caps the chain and returns an
+    /// `Err` (`cfb` 0.17.0 `src/internal/chain.rs:24-33`), so the file is skipped as damaged
+    /// rather than aborting. Since the third review of
     /// kuriya 706 a compound file does not reach calamine at all
     /// ([`refuse_what_calamine_would_read_as_a_compound_file`]); the test still holds the
     /// fixture and the answer.
@@ -4209,7 +4276,7 @@ mod tests {
     }
 
     /// A styles part with one font whose name is `name_len` bytes and `xf_count` cell formats
-    /// that all use it (the shape calamine 0.38.0 copies once per `<xf>`), plus `num_fmts`
+    /// that all use it (the shape calamine 0.41.0 copies once per `<xf>`), plus `num_fmts`
     /// custom number formats.
     fn styles_xml(name_len: usize, xf_count: usize, num_fmts: &[&str]) -> Vec<u8> {
         let mut styles =
@@ -4246,7 +4313,7 @@ mod tests {
         }
     }
 
-    /// (kuriya 706) calamine 0.38.0 copies a cell format's font name into every `<xf>` that
+    /// (kuriya 706) calamine 0.41.0 copies a cell format's font name into every `<xf>` that
     /// uses it, inside `Xlsx::new` where nothing can interrupt it: a 64 KiB name used by 4096
     /// cell formats made a 2 KB workbook allocate 256.7 MiB (measured with calamine alone),
     /// and the same shape scales to an allocation failure, which aborts the process. The
@@ -4309,7 +4376,7 @@ mod tests {
         assert!(err.to_string().contains("4096 cell styles"), "{err}");
     }
 
-    /// A workbook whose part is `xl/{workbook}` (the name calamine 0.38.0 takes from the package
+    /// A workbook whose part is `xl/{workbook}` (the name calamine 0.41.0 takes from the package
     /// relationship), with one worksheet relationship whose `Target` is `target_len` bytes long
     /// and `sheets` `<sheet>` elements that all use it.
     fn xlsx_with_shared_sheet_target(workbook: &str, target_len: usize, sheets: usize) -> Vec<u8> {
@@ -4363,10 +4430,13 @@ mod tests {
     }
 
     /// A 1,024-byte compound file whose FAT points sector 0 at itself, with the directory chain
-    /// starting at sector 0. calamine 0.38.0's `Cfb::new` follows that chain with no length
+    /// starting at sector 0. calamine 0.38.0's own `Cfb::new` followed that chain with no length
     /// limit and no record of the sectors it visited, so `calamine::Xlsx::new` on these bytes
-    /// grows one buffer until the allocation fails (measured: with an allocator capped at
-    /// 256 MiB, `memory allocation of 268435456 bytes failed` within about 3 s).
+    /// grew one buffer until the allocation failed (measured: with an allocator capped at
+    /// 256 MiB, `memory allocation of 268435456 bytes failed` within about 3 s). calamine 0.39.0+
+    /// opens through the `cfb` crate, which errors on a chain that returns to its start sector
+    /// (`cfb` 0.17.0 `src/internal/chain.rs:24-33`); either way the preflight refuses these bytes
+    /// before calamine sees them.
     fn self_looping_fat_compound_file() -> Vec<u8> {
         let mut bytes = vec![0u8; 1024];
         bytes[0..8].copy_from_slice(&crate::parser::ooxml::CFB_MAGIC);
@@ -4450,7 +4520,7 @@ mod tests {
     /// (kuriya 706, second review of 6033909) calamine's `read_workbook` builds a new path string
     /// (`xl_path` + the relationship's `Target`) for every `<sheet>`, inside `Xlsx::new`, with no
     /// limit on how many sheets share one relationship: a 64 KiB `Target` used by 4096 sheets
-    /// made calamine 0.38.0 alone allocate about 256 MiB. The preflight refuses it before
+    /// made calamine 0.41.0 alone allocate about 256 MiB. The preflight refuses it before
     /// calamine opens anything, whatever the workbook part is named.
     #[test]
     fn test_xlsx_refuses_sheets_that_copy_a_long_relationship_target() {
@@ -4588,7 +4658,7 @@ mod tests {
         assert!(doc.chunks[0].content.contains("styled"));
     }
 
-    /// (kuriya 706) calamine 0.38.0 names the workbook part after the package relationship's
+    /// (kuriya 706) calamine 0.41.0 names the workbook part after the package relationship's
     /// `Target` (tafia/calamine#753) instead of always `workbook.xml`, and reads its rels from
     /// `_rels/{name}.rels`. [`resolve_sheet_parts`] follows: a decoy `xl/workbook.xml` that
     /// wires both sheets to one part is not read, and the two sheets of `xl/book.xml` stay two.

@@ -14,6 +14,10 @@ Do not reach for `format-local` here: it renders in the *reader's* timezone, so 
 
 ## [Unreleased]
 
+### Changed
+
+- **Upgrading the `.xlsx` reader to calamine 0.41.0 can change which sheets a workbook yields, so a knowledge base with spreadsheets should be re-indexed with `groove index --force` to pick it up.** 0.41.0 reads some content 0.38.0 dropped (for example cells written as spreadsheet error values by tools other than Excel, and Excel 4.0 macro-sheet workbooks that 0.38.0 rejected whole) and, conversely, now skips a few edge-case inputs 0.38.0 read (a sheet whose cells point outside the grid, a part whose local ZIP header disagrees with the central directory). An unchanged `.xlsx` keeps the chunks it already has until it is re-indexed — on a `--force` run or because the file changed — since `.xlsx` has no content-independent re-read key (kuriya 1304).
+
 ### Fixed
 
 - **Indexing a file of many long chunks with `bge-small-en-v1.5`, and reranking many candidates, no longer peaks at 10 GB or more of memory.** FastEmbed pads the texts of a batch to the longest one in it, so a single 512-token chunk made a whole 256-text batch 512 tokens long. groove now hands FastEmbed at most 32 texts per call, and the reranker runs its model on at most 16 pairs at a time. On Windows, indexing a file of 256 chunks of 512 tokens with `bge-small-en-v1.5` peaks at about 2.5 GB instead of about 10.2 GB, in about the same time; a reranked search over 160 candidates at about 2.8 GB instead of about 8.4 GB, and about 15% slower. Vectors are unchanged up to floating-point noise, so existing indexes do not need rebuilding (kuriya 921).
@@ -25,6 +29,24 @@ Do not reach for `format-local` here: it renders in the *reader's* timezone, so 
   `reqwest`, `ureq` and `tao`, and groove's own code does not call `Url::origin()`.
   `THIRD-PARTY-LICENSES.md` was regenerated with cargo-about 0.9.2 for the new versions
   (kuriya 924).
+- **calamine 0.38.0 → 0.41.0 for RUSTSEC-2026-0628** (crafted `.xls` / `.xlsb` / `.ods` files
+  cause panics and unbounded allocations in calamine's legacy binary parsers; the advisory is
+  scored per crate, though groove cannot reach `.xls` and does not enable `.xlsb` / `.ods`).
+  0.41.0 is taken rather than the patched 0.39.0 because 0.39.0 and 0.40.0 regressed on real
+  `.xlsx` files whose `_rels/.rels` timestamp does not match, fixed in 0.41.0 (tafia/calamine#844,
+  #882). The bump adds cfb 0.17.0 and moves zip 9.0.5 → 9.1.2 (plus a few transitive crates).
+  From 0.39.0 calamine opens compound files through the `cfb` crate, which bounds the FAT chain,
+  so the `.xlsx` preflight's refusal of compound-file bytes is now defence-in-depth rather than
+  the only guard; the preflight's copy of calamine's sheet / styles / workbook rules was re-read
+  against 0.41.0 and holds (`src/parser/xlsx.rs`, kuriya 706).
+- **serde_json 1.0.149 → 1.0.157 for RUSTSEC-2026-0650, RUSTSEC-2026-0649 and RUSTSEC-2026-0659**
+  (a stack overflow parsing deeply nested `Value` past serde_json's depth-128 limit, a `RawValue`
+  validation skip, and a non-UTF-8 error message — a denial of service from untrusted JSON).
+  `Cargo.lock` only. serde_json's `Value` is reached from the Streamable-HTTP transport, which
+  reads a request body with `serde_json::from_slice::<serde_json::Value>`
+  (`src/transport/http.rs`), so a crafted POST body is the reachable path.
+- `THIRD-PARTY-LICENSES.md` was regenerated with cargo-about 0.9.2 for calamine 0.41.0 and the
+  crates it pulls in (cfb 0.17.0 is new) (kuriya 1304).
 
 ### Internal
 
