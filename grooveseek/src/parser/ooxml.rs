@@ -707,7 +707,7 @@ mod tests {
     /// ちょうど budget の大きさの part は読める (Deflate)。zip 9.0.1 (zip-rs/zip2#1022) 以降の zip
     /// は申告 size を超える read を `Err` にするが、正常な entry は末尾で `Ok(0)` を返すので、
     /// [`read_zip_part_within`] の `take(bound + 1)` が 1 byte 余分に求めても error にならない
-    /// (zip 9.0.5 の `Crc32Reader` が申告 size を理由に `Err` にするのは、申告より多い byte が
+    /// (zip 9.1.2 の `Crc32Reader` が申告 size を理由に `Err` にするのは、申告より多い byte が
     /// 実際に出た時だけ)。
     /// [`test_read_zip_entry_accepts_entry_within_cap`] の entry は cap よりずっと小さく、この
     /// 境目を見ていない。
