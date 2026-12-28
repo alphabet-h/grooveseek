@@ -14,6 +14,8 @@ Do not reach for `format-local` here: it renders in the *reader's* timezone, so 
 
 ## [Unreleased]
 
+## [1.24.4] - 2026-12-29
+
 ### Changed
 
 - **Upgrading the `.xlsx` reader to calamine 0.41.0 can change which sheets a workbook yields, so a knowledge base with spreadsheets should be re-indexed with `groove index --force` to pick it up.** 0.41.0 reads some content 0.38.0 dropped (for example cells written as spreadsheet error values by tools other than Excel, and Excel 4.0 macro-sheet workbooks that 0.38.0 rejected whole) and, conversely, now skips a few edge-case inputs 0.38.0 read (a sheet whose cells point outside the grid, a part whose local ZIP header disagrees with the central directory). An unchanged `.xlsx` keeps the chunks it already has until it is re-indexed — on a `--force` run or because the file changed — since `.xlsx` has no content-independent re-read key (kuriya 1304).
@@ -7100,7 +7102,8 @@ First public release. An MCP server providing semantic hybrid search (sqlite-vec
 - `cargo fmt` / `cargo clippy --all-targets` clean
 - Personal dev artifacts moved to `.dev/` (excluded via `.git/info/exclude`)
 
-[Unreleased]: https://github.com/alphabet-h/grooveseek/compare/v1.24.3...HEAD
+[Unreleased]: https://github.com/alphabet-h/grooveseek/compare/v1.24.4...HEAD
+[1.24.4]: https://github.com/alphabet-h/grooveseek/compare/v1.24.3...v1.24.4
 [1.24.3]: https://github.com/alphabet-h/grooveseek/compare/v1.24.2...v1.24.3
 [1.24.2]: https://github.com/alphabet-h/grooveseek/compare/v1.24.1...v1.24.2
 [1.24.1]: https://github.com/alphabet-h/grooveseek/compare/v1.24.0...v1.24.1
