@@ -1,17 +1,22 @@
 //! Markdown (`.md`) parser. Moved from the old `src/markdown.rs` and adapted
-//! to the `Parser` trait. Behaviour is identical to legacy.
+//! to the `Parser` trait. Behaviour is identical to legacy, except that text too long for one
+//! chunk is cut into several ([`crate::parser::markdown::MD_SECTION_SPLIT_CHARS`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 
 use serde::de::{self, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use super::code::MAX_CHUNKS_PER_FILE;
+use super::text_split::{TEXT_PIECE_MAX_CHARS, split_text, text_budget_for_at_most};
 use super::{Chunk, FieldValue, Frontmatter, ParsedDocument, Parser};
 
 /// Markdown parser. Handles YAML frontmatter + heading-based chunking using
 /// [`pulldown-cmark`](https://crates.io/crates/pulldown-cmark) rules informally
-/// (we only split on `## ` / `### ` prefixes, we do not traverse the AST).
+/// (we only split on `## ` / `### ` prefixes, we do not traverse the AST). A section over
+/// [`MD_SECTION_SPLIT_CHARS`] is then cut at its paragraphs ([`crate::parser::text_split`]).
 pub struct MarkdownParser;
 
 impl Parser for MarkdownParser {
@@ -533,13 +538,45 @@ fn extract_frontmatter(raw: &str) -> (Frontmatter, String, Option<String>) {
 /// clippy::type_complexity 回避のための alias。
 type RawChunk = (Option<(u8, String)>, Vec<String>, String);
 
+/// The longest section that is always one chunk, in characters. A longer one is cut into pieces
+/// of at most [`TEXT_PIECE_MAX_CHARS`], wider if the file needs that to stay within
+/// [`MAX_CHUNKS_PER_FILE`] ([`text_budget_for_at_most`]). Each piece keeps the heading, the level
+/// and the context of its section.
+///
+/// Only a `##` or `###` line is a heading here; an h1 is a line of text. A body without either
+/// has no sections and is cut like a `.txt` file, as soon as it is over [`TEXT_PIECE_MAX_CHARS`].
+///
+/// Left whole at any length are a section whose heading is over [`MD_SPLIT_HEADING_MAX_CHARS`],
+/// and every section of a file that has [`MAX_CHUNKS_PER_FILE`] or more of them.
+pub(crate) const MD_SECTION_SPLIT_CHARS: usize = 16_384;
+
+/// The longest heading, in characters, of a section that may be cut.
+///
+/// Every piece holds a copy of the heading, so a heading of many megabytes would cost its length
+/// once per piece.
+///
+/// The cap on a context is the same number, but this one is not derived from it: a change to that
+/// cap must not change where files are cut. When this number does change, the value of the
+/// Markdown chunk policy an index records has to change with it. The number is not part of that
+/// value, and an index that is not told would keep the old cuts.
+pub(crate) const MD_SPLIT_HEADING_MAX_CHARS: usize = 200;
+
 fn chunk_body(body: &str, excludes: &[&str], title: Option<&str>) -> Vec<Chunk> {
-    let raw_chunks = split_at_headings(body, excludes);
-    merge_and_build(raw_chunks, title)
+    // Asked of the body, because the sections do not tell: a lead that took in every section
+    // after it, or that comes before excluded ones only, is one section without a heading too.
+    let has_headings = body.lines().any(|line| strip_heading(line).is_some());
+    let threshold = if has_headings {
+        MD_SECTION_SPLIT_CHARS
+    } else {
+        TEXT_PIECE_MAX_CHARS
+    };
+    let merged = merge_short(split_at_headings(body, excludes));
+    build_chunks(cut_large(merged, threshold), title)
 }
 
 /// The sections of the body at its `##` / `###` headings, each with the ancestry it had when it
-/// opened (ancestors cut by [`super::context_ancestor`]), before the 50-char merge.
+/// opened (ancestors cut by [`super::context_ancestor`]), before the 50-char merge and the cut of
+/// the long ones.
 fn split_at_headings(body: &str, excludes: &[&str]) -> Vec<RawChunk> {
     // raw_chunks: (heading, 祖先見出しスナップショット, content)
     let mut raw_chunks: Vec<RawChunk> = Vec::new();
@@ -597,8 +634,8 @@ fn split_at_headings(body: &str, excludes: &[&str]) -> Vec<RawChunk> {
     raw_chunks
 }
 
-/// [`split_at_headings`]'s sections after the 50-char merge, as chunks with their context.
-fn merge_and_build(raw_chunks: Vec<RawChunk>, title: Option<&str>) -> Vec<Chunk> {
+/// [`split_at_headings`]'s sections after the 50-char merge.
+fn merge_short(raw_chunks: Vec<RawChunk>) -> Vec<RawChunk> {
     // 50-char 未満 chunk は直前 chunk に merge。heading / level / **ancestry** は
     // 最初に出現した heading のものを維持 (legacy 挙動 + E-9 の ancestry 引継ぎ)。
     let mut merged: Vec<RawChunk> = Vec::new();
@@ -616,29 +653,86 @@ fn merge_and_build(raw_chunks: Vec<RawChunk>, title: Option<&str>) -> Vec<Chunk>
             merged.push((heading, ancestry, content));
         }
     }
+    merged
+}
 
+/// A section and the ranges of its content that become chunks.
+struct CutSection {
+    heading: Option<(u8, String)>,
+    ancestry: Vec<String>,
+    content: String,
+    /// In order. A section left whole has one, over all of the content.
+    pieces: Vec<Range<usize>>,
+}
+
+/// Cuts the sections over `threshold` characters, all with the one budget that keeps the file
+/// within [`MAX_CHUNKS_PER_FILE`]. Cuts none if no budget can. See [`MD_SECTION_SPLIT_CHARS`].
+fn cut_large(merged: Vec<RawChunk>, threshold: usize) -> Vec<CutSection> {
+    // The length of a section to cut, `None` for one to leave whole.
+    let length_to_cut = |(heading, _, content): &RawChunk| {
+        let may_cut = heading
+            .as_ref()
+            .is_none_or(|(_, text)| text.chars().count() <= MD_SPLIT_HEADING_MAX_CHARS);
+        let length = content.chars().count();
+        (may_cut && length > threshold).then_some(length)
+    };
+    let budget = text_budget_for_at_most(
+        merged.iter().filter_map(length_to_cut).sum(),
+        TEXT_PIECE_MAX_CHARS,
+        MAX_CHUNKS_PER_FILE,
+        merged.len(),
+    );
     merged
         .into_iter()
-        .enumerate()
-        .map(|(i, (heading_pair, ancestry, content))| {
-            let (level, heading) = match heading_pair {
-                Some((lvl, text)) => (Some(lvl), Some(text)),
-                None => (None, None),
+        .map(|section| {
+            let budget = budget.filter(|_| length_to_cut(&section).is_some());
+            let (heading, ancestry, content) = section;
+            let pieces = match budget {
+                Some(budget) => split_text(&content, budget),
+                // Not `vec![0..content.len()]`: clippy::single_range_in_vec_init.
+                None => std::iter::once(0..content.len()).collect(),
             };
-            // context parts: [title, ...ancestry, heading]
-            let context = super::heading_context(title, &ancestry, heading.as_deref());
-            Chunk {
-                index: i,
+            CutSection {
                 heading,
-                level,
+                ancestry,
                 content,
-                context,
-                line_range: None,
-                symbol_kind: None,
-                table_rows: None,
+                pieces,
             }
         })
         .collect()
+}
+
+/// The chunks of the sections, numbered through the file.
+///
+/// A section left whole moves into its chunk. The text of one that was cut is gone before the
+/// next section is copied from.
+fn build_chunks(sections: Vec<CutSection>, title: Option<&str>) -> Vec<Chunk> {
+    let mut chunks = Vec::with_capacity(sections.iter().map(|s| s.pieces.len()).sum());
+    for section in sections {
+        let (level, heading) = section.heading.unzip();
+        let content = section.content;
+        // context parts: [title, ...ancestry, heading]
+        let context = super::heading_context(title, &section.ancestry, heading.as_deref());
+        let chunk = |index, heading, content, context| Chunk {
+            index,
+            heading,
+            level,
+            content,
+            context,
+            line_range: None,
+            symbol_kind: None,
+            table_rows: None,
+        };
+        if section.pieces.first() == Some(&(0..content.len())) {
+            chunks.push(chunk(chunks.len(), heading, content, context));
+            continue;
+        }
+        for piece in section.pieces {
+            let text = content[piece].to_string();
+            chunks.push(chunk(chunks.len(), heading.clone(), text, context.clone()));
+        }
+    }
+    chunks
 }
 
 fn strip_heading(line: &str) -> Option<(u8, String)> {
@@ -1226,5 +1320,234 @@ larger body enough enough enough enough enough enough enough.";
         let ctx = chunks[1].context.as_deref().unwrap();
         assert_eq!(ctx.chars().count(), 200);
         assert!(ctx.ends_with('\u{3000}'));
+    }
+
+    // feature-70: sections too long for one chunk. The sizes are written out rather than read
+    // from the constants, so that changing one of those shows here.
+
+    /// `n` characters of three bytes each: a threshold that counted bytes would show.
+    fn cjk(n: usize) -> String {
+        "大".repeat(n)
+    }
+
+    /// Twelve paragraphs of 1498 characters, 17,998 in all. No two of them fit in one piece.
+    fn big() -> String {
+        vec![cjk(1498); 12].join("\n\n")
+    }
+
+    /// 60 characters: too short to be cut and too long to be merged.
+    const SMALL: &str = "a section body of sixty characters which nothing merges here";
+
+    fn chars(text: &str) -> usize {
+        text.chars().count()
+    }
+
+    fn cut(body: &str) -> Vec<Chunk> {
+        chunk_body(body, &[], Some("T"))
+    }
+
+    /// The number of chunks under a heading.
+    fn count_under(chunks: &[Chunk], heading: &str) -> usize {
+        let under = |c: &&Chunk| c.heading.as_deref() == Some(heading);
+        chunks.iter().filter(under).count()
+    }
+
+    fn assert_numbered_from_zero(chunks: &[Chunk]) {
+        for (i, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index, i);
+        }
+    }
+
+    #[test]
+    fn sections_within_the_threshold_are_left_as_the_merge_made_them() {
+        // Exactly at the threshold, in paragraphs that a cut would fall between.
+        let full = format!("{}\n\n{}", vec![cjk(1498); 10].join("\n\n"), cjk(1384));
+        assert_eq!(chars(&full), 16_384);
+        let body = format!(
+            "lead: {SMALL}\n\n## 前\n\n{}\n\n## 短\n\nok\n\n### 節\n\n{full}\n\n## 後\n\n{SMALL}\n",
+            cjk(200)
+        );
+        let merged = merge_short(split_at_headings(&body, &[]));
+        assert_eq!(merged.len(), 4, "premise: the short section was merged");
+
+        let chunks = cut(&body);
+        assert_numbered_from_zero(&chunks);
+        let got: Vec<_> = chunks
+            .into_iter()
+            .map(|c| (c.level.zip(c.heading), c.content, c.context))
+            .collect();
+        let want: Vec<_> = merged
+            .into_iter()
+            .map(|(heading, ancestry, content)| {
+                let text = heading.as_ref().map(|(_, text)| text.as_str());
+                let context = super::super::heading_context(Some("T"), &ancestry, text);
+                (heading, content, context)
+            })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_section_over_the_threshold_is_cut_under_its_own_heading() {
+        use crate::quality::{
+            DEFAULT_QUALITY_THRESHOLD, QualityProfile, chunk_quality_score, passes_quality_filter,
+        };
+        let (before, after) = (cjk(200), "b".repeat(200));
+        let body = format!(
+            "## 親\n\n{before}\n\n### 節\n\n{}\n\n以上。\n\n## 後\n\n{after}\n",
+            big()
+        );
+        let chunks = cut(&body);
+        assert_eq!(chunks.len(), 14);
+        assert_numbered_from_zero(&chunks);
+
+        for (chunk, heading, content) in [(&chunks[0], "親", before), (&chunks[13], "後", after)]
+        {
+            assert_eq!(chunk.heading.as_deref(), Some(heading));
+            assert_eq!(chunk.level, Some(2));
+            assert_eq!(chunk.content, content);
+            assert_eq!(chunk.context, Some(format!("T > {heading}")));
+        }
+
+        let pieces = &chunks[1..13];
+        let sizes: Vec<usize> = pieces.iter().map(|c| chars(&c.content)).collect();
+        // Search would hide the last paragraph on its own, so the piece before it took it in.
+        assert_eq!(sizes, [vec![1498; 11], vec![1503]].concat());
+        assert!(pieces[11].content.ends_with("以上。"));
+        for piece in pieces {
+            assert_eq!(piece.heading.as_deref(), Some("節"));
+            assert_eq!(piece.level, Some(3));
+            assert_eq!(piece.context.as_deref(), Some("T > 親 > 節"));
+            assert_eq!(piece.line_range, None);
+            assert_eq!(piece.symbol_kind, None);
+            assert!(piece.table_rows.is_none());
+            let score = chunk_quality_score(None, &piece.content, QualityProfile::Text);
+            assert!(passes_quality_filter(score, DEFAULT_QUALITY_THRESHOLD));
+        }
+    }
+
+    #[test]
+    fn a_section_the_merge_grew_past_the_threshold_is_cut() {
+        let section = format!("{}\n\n{}", vec![cjk(1498); 10].join("\n\n"), cjk(1380));
+        assert_eq!(chars(&section), 16_380, "premise: within the threshold");
+        let chunks = cut(&format!("## 大\n\n{section}\n\n## 短\n\nok\n"));
+        let sizes: Vec<usize> = chunks.iter().map(|c| chars(&c.content)).collect();
+        assert_eq!(sizes, [vec![1498; 10], vec![1390]].concat());
+        assert_eq!(count_under(&chunks, "大"), 11);
+        assert!(chunks[10].content.ends_with("\n\n## 短\n\nok"));
+    }
+
+    #[test]
+    fn markdown_without_section_headings_is_cut_like_txt() {
+        let body = format!("\n# 題\n\n{}\n\n{}\n", cjk(700), cjk(799));
+        let text = body.trim();
+        assert_eq!(chars(text), 1506);
+        let chunks = cut(&body);
+        assert_eq!(chunks.len(), 2);
+        assert_numbered_from_zero(&chunks);
+        let pieces = crate::parser::text_split::split_text(text, 1500);
+        let contents: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            pieces.into_iter().map(|p| &text[p]).collect::<Vec<_>>()
+        );
+        for chunk in &chunks {
+            assert_eq!((chunk.heading.as_deref(), chunk.level), (None, None));
+            assert_eq!(chunk.context.as_deref(), Some("T"));
+        }
+
+        let body = format!("# 題\n\n{}\n\n{}", cjk(700), cjk(793));
+        assert_eq!(chars(&body), 1500);
+        let chunks = cut(&body);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].content, body);
+    }
+
+    /// 2,000 characters in two paragraphs, which a body with no section heading is cut between.
+    fn lead() -> String {
+        format!("{}\n\n{}", cjk(1000), cjk(998))
+    }
+
+    #[test]
+    fn a_lead_that_took_in_short_sections_keeps_the_section_threshold() {
+        let chunks = cut(&format!("{}\n\n## 短\n\nok\n", lead()));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].heading, None);
+        assert_eq!(chunks[0].content, format!("{}\n\n## 短\n\nok", lead()));
+    }
+
+    #[test]
+    fn a_lead_before_excluded_sections_keeps_the_section_threshold() {
+        let body = format!("{}\n\n## 参考\n\n{SMALL}\n", lead());
+        let chunks = chunk_body(&body, &["参考"], Some("T"));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].heading, None);
+        assert_eq!(chunks[0].content, lead());
+    }
+
+    /// `n` sections of [`SMALL`].
+    fn small_sections(n: usize) -> String {
+        (0..n).map(|i| format!("## s{i}\n\n{SMALL}\n\n")).collect()
+    }
+
+    #[test]
+    fn markdown_with_512_sections_is_not_cut() {
+        let large = format!("{}\n\n{}", vec![cjk(998); 19].join("\n\n"), cjk(1000));
+        assert_eq!(chars(&large), 20_000);
+        let chunks = cut(&format!("{}## 大\n\n{large}\n", small_sections(511)));
+        assert_eq!(chunks.len(), 512);
+        assert_eq!(chunks[511].content, large);
+    }
+
+    #[test]
+    fn many_large_sections_stay_within_512_chunks() {
+        /// Lines of `short` and `long` characters by turns. Two neighbours are too long for one
+        /// piece at the budget a wrong bound would give, and not at the right one.
+        fn by_turns(lines: usize, short: usize, long: usize) -> String {
+            let line = |i| match i % 2 {
+                0 => "p".repeat(short),
+                _ => "q".repeat(long),
+            };
+            (0..lines).map(line).collect::<Vec<_>>().join("\n")
+        }
+        fn chunks_of(large: &[String], small: usize) -> usize {
+            let large: String = large
+                .iter()
+                .enumerate()
+                .map(|(i, text)| format!("## large {i}\n\n{text}\n\n"))
+                .collect();
+            cut(&(large + &small_sections(small))).len()
+        }
+
+        let section = by_turns(5, 160, 11_990);
+        assert_eq!(chars(&section), 24_464);
+        let many = chunks_of(&vec![section; 100], 20);
+
+        let sections = [167, 167, 169].map(|lines| by_turns(lines, 40, 1460));
+        assert_eq!(chars(&sections.concat()), 375_620);
+        let few = chunks_of(&sections, 10);
+        assert_eq!((many, few), (220, 179));
+    }
+
+    #[test]
+    fn a_section_with_an_overlong_heading_is_left_whole() {
+        let (longest, overlong) = ("見".repeat(200), "見".repeat(201));
+        let chunks = cut(&format!("## {longest}\n\n{}\n", big()));
+        assert_eq!(chunks.len(), 12);
+        assert_eq!(count_under(&chunks, &longest), 12);
+
+        let chunks = cut(&format!("## {overlong}\n\n{}\n", big()));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].heading.as_deref(), Some(overlong.as_str()));
+        assert_eq!(chunks[0].content, big());
+
+        // Nor does what is left whole widen the pieces of a section that is cut.
+        let chunks = cut(&format!(
+            "## {overlong}\n\n{}\n\n## 節\n\n{}\n",
+            cjk(400_000),
+            big()
+        ));
+        assert_eq!(chunks.len(), 13);
+        assert_eq!(count_under(&chunks, "節"), 12);
     }
 }
