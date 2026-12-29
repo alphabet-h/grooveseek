@@ -179,7 +179,7 @@ GitHub より先に本物を拾う (同 r4 / r5、round 10 後の 2 件)。ど�
 
 **plugin / CLI が無い環境では前掃除なしで GitHub round のみ**。無いときは push 前の実行が
 黙って skip にはならず止まる (plugin 未 install は `Cannot find module` で exit 1、CLI 無しは
-`ensureCodexAvailable` の install 案内)。**未 login だけは事前に検査されない** — review は
+`codex: command not found` で `models:` が空になり exit 1)。**未 login だけは事前に検査されない** — review は
 `ensureCodexAvailable` (CLI の有無だけ) しか通らず、認証は app-server が起動してから失敗する。
 login 状態は自分で `/codex:setup` を打って確かめ、無ければ `codex login`。止まった時点で
 入れるか諦めるかを決め、諦めたなら下の GitHub round を最初から回す。
@@ -200,7 +200,7 @@ plugin の agent 定義は `task` だけを forward し、`adversarial-review` �
 plugin の更新で壊れる:
 
 ```bash
-S=<scratchpad>; rm -f "$S/local-1.out" "$S/local-1.err"
+S=<scratchpad>; rm -f "$S/local-1.out" "$S/local-1.err" || exit 1
 CODEX_PLUGIN=$(ls -d ~/.claude/plugins/cache/openai-codex/codex/*/ | sort -V | tail -1)
 MODELS=$(codex debug models | jq -r '[.models[] | select(.visibility == "list")] | sort_by(.priority)[].slug' | tr -d '\r'); echo "models:" $MODELS
 MODEL=${MODELS%%$'\n'*}
@@ -215,8 +215,8 @@ MODEL=${MODELS%%$'\n'*}
 - `~/.codex/config.toml` の既定に任せない。desktop app と共有の file なので、app の側の新しい model 名が入っていると
   CLI では 400 になる。`~/.codex/models_cache.json` も app と CLI が上書きし合うので、一覧として読まない
 - `models:` の後が空なら review は打たれず、`exit=1` で `local-1.*` も出来ない (先頭の `rm` は、この時に前の回の
-  結果を今回のものと読まないため)。block の stderr (`jq: command not found` / `parse error`) を読み、
-  何も無ければ `codex debug models` を単独で打つ
+  結果を今回のものと読まないため。消せなければそこで止まる)。block の stderr (`command not found` /
+  `parse error`) を読み、何も無ければ `codex debug models` を単独で打つ
 - 未 login だと、CLI に同梱の一覧が error なしで返る (使えない名前も混ざる)。一覧の名前が 400 なら login を確かめる
 - `Selected model is at capacity` で落ちたら、`models:` の次の名前を `--model` に渡して打ち直す。
   model ごとの記録と runtime の罠は `.dev/knowledge/codex-plugin-review-model-pitfalls.md` (KB の記録。DT には無い)
