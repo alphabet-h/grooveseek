@@ -8,7 +8,7 @@ Claude Code の [PostToolUse hook](https://docs.claude.com/en/docs/claude-code/h
 
 | ファイル | 用途 |
 |---|---|
-| `settings.snippet.json` | プロジェクトの `.claude/settings.json` にコピーする最小 `hooks` ブロック — **完全な settings ファイルではない**。`Write` / `Edit` / `MultiEdit` / `Skill` 実行後に無条件で index 再構築する。**その `groove index` は config を名指ししない。プロジェクト内の `groove.toml` と併用する前に Tier A の注記を読むこと** |
+| `settings.snippet.json` | プロジェクトの `.claude/settings.json` にコピーする最小 `hooks` ブロック — **完全な settings ファイルではない**。`Write` / `Edit` / `MultiEdit` / `Skill` 実行後に無条件で index 再構築する。**その `groove index` は config を名指ししない。バイナリの隣に無い `groove.toml` と併用する前に Tier A の注記を読むこと** |
 | `rebuild-on-edit.sh` | tool payload を精査して、編集ファイルが `$KB_PATH` 配下のときだけ再構築する、より高機能なシェル hook。Claude Code プロジェクトがナレッジベース外のファイルも触る場合に推奨。Unix ライクなシェル (bash + jq) が必要。Windows ユーザは Git Bash または WSL から実行すること |
 
 **`Skill` matcher に関する注意**: 執筆時点 (Claude Code v1.x) では skill は `Skill` ツール経由で公開されている。インストール済みの Claude Code バージョンでこのツールが rename / split された場合は、matcher を合わせて調整する — groove 本体はツール名に依存していない。
@@ -101,7 +101,8 @@ Claude Code の [PostToolUse hook](https://docs.claude.com/en/docs/claude-code/h
 
 `groove service install` が置いた `groove.toml` を使う時も設定する。信頼されるファイルだが、
 `groove index` は自分では見つけないので、設定しないと rebuild が組み込みの既定の設定で走り、
-同じ文書を消すことがある。(その service の server は、watcher が有効な間 (既定) は編集を
+同じ文書を消すことがある。`~` ではなく絶対 path で書き、空白を含むなら (macOS の path がそう)
+引用符で囲む。(その service の server は、watcher が有効な間 (既定) は編集を
 すべて自分で拾う。その構成ではこの hook を外す。[補足](#補足) を参照。)
 
 `groove` バイナリの隣にあるなら未設定でよい。groove が自分で見つけ、信頼するので、何も戻されない。

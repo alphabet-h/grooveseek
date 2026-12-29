@@ -11,7 +11,7 @@ re-run indexing manually.
 
 | File | Purpose |
 |---|---|
-| `settings.snippet.json` | Minimal `hooks` block to copy into your project's `.claude/settings.json` — it is **not** a complete settings file. Rebuilds the index unconditionally after any `Write` / `Edit` / `MultiEdit` / `Skill`. **Its `groove index` names no config; read the note under Tier A before using it with a project-scoped `groove.toml`.** |
+| `settings.snippet.json` | Minimal `hooks` block to copy into your project's `.claude/settings.json` — it is **not** a complete settings file. Rebuilds the index unconditionally after any `Write` / `Edit` / `MultiEdit` / `Skill`. **Its `groove index` names no config; read the note under Tier A before using it with a `groove.toml` that is not beside the binary.** |
 | `rebuild-on-edit.sh` | Richer shell hook that inspects the tool payload and only rebuilds when the edited file is under `$KB_PATH`. Recommended when the Claude Code project touches files outside the knowledge base. Requires a Unix-like shell (bash + jq); Windows users should run it from Git Bash or WSL. |
 
 **Notes on the `Skill` matcher**: Claude Code exposes skills via a `Skill` tool at the time of writing (v1.x). If your installed Claude Code version renames or splits this tool, adjust the matcher accordingly — no other part of groove depends on the tool name.
@@ -126,7 +126,8 @@ So name the file when it lives beside the project:
 
 Set it for a `groove.toml` that `groove service install` placed, too. That file
 is trusted, but `groove index` does not find it by itself: the rebuild would run
-with the built-in defaults, and can remove the same documents. (The server of
+with the built-in defaults, and can remove the same documents. Give an absolute
+path, not `~`, and quote it if it has a space (the macOS one does). (The server of
 such a service picks up every edit itself while its watcher is on, which is the
 default. Then drop this hook; see [Notes](#notes).)
 

@@ -23,6 +23,16 @@ with **AND** semantics — all conditions must match for a chunk to appear in
 | `fields` | object | `{"status": ["active"], "environment": ["dev", "prod"]}` | Declared frontmatter keys (v1.9.0+): each key must hold one of its values |
 | `fields_not` | object | `{"status": ["deprecated"]}` | Drop a document holding one of the values; a document without the key stays |
 
+**These filters can return fewer hits than match.** `category`, `topic`,
+`path_globs`, `tags_any`, `tags_all`, `date_from`, `date_to` and `min_quality`
+are applied after the search has taken its candidates: a fixed number of the
+best-ranked chunks in the whole knowledge base. When a large file outside the
+filter fills those places, results that match can be missing, and the reply does
+not say so. A long `.txt` is many chunks (v1.25.0+), so one such file can do it.
+A `limit` above 10 takes more candidates. `fields` and `fields_not` are far
+less affected: they are applied while the candidates are taken, and the search by
+meaning looks through up to 4,096 of the nearest chunks for them.
+
 ## `path_globs`
 
 - Patterns prefixed with `!` are exclusion patterns.

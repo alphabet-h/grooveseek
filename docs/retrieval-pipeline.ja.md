@@ -39,7 +39,7 @@ query
 │                                              (max_expanded で   │
 │                                               cap)              │
 │         else                                  → 隣接 sibling    │
-│                                              マージ (level 整合)│
+│                                              マージ (前後)      │
 │       score / rank / path / match_spans は不変                  │
 │       `expanded_from` に展開元の range を載せる                 │
 └─────────────────────────────────────────────────────────────────┘
@@ -121,7 +121,7 @@ RRF の定数と bm25 の 3 つの列重みは、v0.13.0 以降 `groove.toml` �
 **Parent retriever が何をするか**: ヒットチャンクが小さい (見出し下の 1 行 bullet など) と LLM が周辺コンテキスト不足で上手く回答できないことがある。Parent retriever は以下のように小さなヒットの `content` を書き換える:
 
 - **ドキュメント全体 fallback** — `whole_doc_threshold_tokens` (既定 100) 未満のチャンクには文書全体を返す (`max_expanded_tokens` で cap)
-- **隣接 sibling マージ** — それ以外は同じ heading level で前後に隣接するチャンクを `max_expanded_tokens` まで連結する
+- **隣接 sibling マージ** — それ以外は、すぐ前とすぐ後のチャンクをヒットの `content` に連結する。ヒットとその隣の合計が `max_expanded_tokens` を超える時は、隣を 1 つも付けず、ヒットのチャンクだけを返す
 
 元のヒットの score / rank / path / `match_spans` は **保持される**。新しい `expanded_from` フィールドが「どの range が merge されたか」を伝える。relevance ランキングは変わらない — parent retriever は表示内容を入れ替えるだけで順序には触れない。
 
@@ -134,6 +134,8 @@ RRF の定数と bm25 の 3 つの列重みは、v0.13.0 以降 `groove.toml` �
 | `max_expanded_tokens` | `2000` | 下流 LLM の context 予算が潤沢 (Claude 200K、GPT-4 128K) | 多数の同時 client にレスポンスを返すとき (応答サイズの上限) |
 
 **cap の相互作用**: `max_expanded_tokens` は予測可能性のため embedder の最大シーケンス長以下に保つべき。BGE-M3 は 8192 max なので既定 2000 は十分余裕がある。embedder cap を超えて上げると、index 時には embedder が見ていない量のテキストが返される可能性がある。
+
+**長い日本語のテキスト**には既定より大きい値が要る。groove は 4 byte を 1 token と数えるので、1,500 字の片は約 1,125 token、前後の片を合わせると約 3,400 token になる。`max_expanded_tokens` を約 3,500 にすると、そうしたヒットに前後の片が付く。2000 ではヒットの片だけが返る。
 
 **`token_count` が NULL の行**: v0.7.0 以前の index では `chunks.token_count` が NULL。Parent retriever はこれらの行に `len(content) / 4` フォールバックを使う (indexer 側の estimator と整合)。これがないと cap が silent に bypass される (元の codex が見つけたバグ。`tests/search_parent_integration.rs` で固定済み)
 

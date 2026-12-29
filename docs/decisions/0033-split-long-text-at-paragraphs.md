@@ -142,9 +142,10 @@ pieces than a file may have?
 - **Two policy keys** join the predicate of ADR-0029, written after the `.pptx`
   keys: `txt_chunk_policy` (`paragraphs-1500-widen-pow2`), then `md_chunk_policy`
   (`split-sections-over-16384-pieces-1500-widen-pow2`). The values hold 1,500 and
-  16,384, and tests tie them to the constants. The bound of 512, the 200-character
-  heading limit and the quality threshold decide the cuts too but are not in the
-  values, so a change to one of them needs new values as well.
+  16,384, and tests tie them to the constants. Whatever else decides the cuts is not
+  in the values, so a change to it needs new values as well: the bound of 512, the
+  merge of sections under 50 bytes, the 200-character heading limit and the quality
+  threshold are examples.
 - **The Markdown re-read also does the run's other one-time checks.** Markdown is
   the first format with such a pass that has a frontmatter. The pass reads a file
   once, so that read also does the frontmatter check and records the newly declared
@@ -176,7 +177,9 @@ pieces than a file may have?
   what the parser makes today for another reason, such as an `exclude_headings`
   changed without `--force`.
 - **The server is down while it runs.** Stop every running `groove serve`, let
-  `groove index` finish, then start the new version. Restarting the daemon first,
+  `groove index` finish, then start the new version and call its `rebuild_index`
+  once: a server that starts does not look for files edited while `groove index`
+  ran. Restarting the daemon first,
   as ADR-0029 has it, would leave the pass to that daemon's `rebuild_index`, and the
   server answers nothing until it is done (ADR-0014).
 - **One file costs up to 512 embeddings**, as a source file does, where a `.txt`
@@ -200,7 +203,11 @@ pieces than a file may have?
   search only. The limit does not change with the language.
 - **Past 512 chunks the vectors cover less.** The pieces of a 50 MiB ASCII text are
   384,000 characters long, and the 512 tokens a vector sees are about 0.5% of that
-  in English (estimated). Full-text search reaches all of it.
+  in English (estimated). Full-text search reaches all of it, except a word that a
+  cut inside a line falls in.
+- **A cut inside a line can fall inside a word**, and full-text search does not find
+  that one occurrence. Only a line longer than a piece is cut that way, so line
+  breaks in very long lines avoid it.
 - **Nothing marks a file whose pieces were widened.** `parse:too-many-chunks` says
   that a source file lost its definitions, and `groove doctor` reports it as that.
   A widened text has lost no metadata, and the length of a piece shows in the hit.
@@ -212,7 +219,10 @@ pieces than a file may have?
 - **A reranked search over a large `.txt` file is slower.** Its candidates are now
   the pieces, up to 512 tokens each, where the file used to be one candidate.
 - **`get_connection_graph` started from a long `.txt` has one seed per piece**
-  instead of one. Past `max_seed_chunks` (default 32) it reports a truncation.
+  instead of one. Past `max_seed_chunks` (default 32) it reports a truncation. When
+  those pieces are close to each other they can take the places of the document's
+  neighbours, so fewer connections come back, or none, and `truncated` does not say
+  so; a larger `fan_out` looks at more candidates.
 - **Going back to an earlier version needs a `--force` on the return.** The earlier
   version does not know the two keys. It writes files the old way, and its own
   `--force` leaves the keys in place, so the pass does not run again. Run

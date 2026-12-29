@@ -23,6 +23,14 @@
 | `fields` | object | `{"status": ["active"], "environment": ["dev", "prod"]}` | スキーマが宣言した frontmatter key (v1.9.0+): 各 key が列挙値のいずれかを持つ |
 | `fields_not` | object | `{"status": ["deprecated"]}` | 列挙値のいずれかを持つ文書を除外。key を持たない文書は残る |
 
+**次のフィルタでは、一致するものがあっても結果が減ることがある。** `category`、`topic`、
+`path_globs`、`tags_any`、`tags_all`、`date_from`、`date_to`、`min_quality` は、検索が候補を
+取った後に適用される。候補は、ナレッジベース全体で順位が上の chunk を決まった数だけ取ったもの。
+フィルタの範囲の外にある大きなファイルがその枠を埋めると、一致するはずの結果が抜けることがあり、
+返事はそれを知らせない。長い `.txt` は chunk が多いので (v1.25.0+)、1 本でもこれが起き得る。
+`limit` を 10 より大きくすると候補も増える。`fields` と `fields_not` ではずっと起きにくい:
+候補を取る時に適用され、意味による検索は、近い方から最大 4,096 個の chunk までの中を探す。
+
 ## `path_globs`
 
 - `!` 接頭辞のパターンは除外用

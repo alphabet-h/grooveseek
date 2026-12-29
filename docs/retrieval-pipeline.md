@@ -39,7 +39,7 @@ query
 │                                              (capped at         │
 │                                               max_expanded)     │
 │         else                                  → adjacent merge  │
-│                                              (level-aware)      │
+│                                              (before / after)   │
 │       Score / rank / path / match_spans untouched.              │
 │       `expanded_from` carries the source range.                 │
 └─────────────────────────────────────────────────────────────────┘
@@ -121,7 +121,7 @@ When **MMR is enabled**, groove pulls a *larger candidate pool* (`limit × 5`, m
 **What parent retriever does**: when a hit chunk is small (e.g. a single-line bullet under a heading), the LLM may not have enough surrounding context to answer well. Parent retriever rewrites the `content` field of small hits so that:
 
 - **Whole-document fallback** for chunks below `whole_doc_threshold_tokens` (default 100): the entire document is returned, capped at `max_expanded_tokens`.
-- **Adjacent-sibling merge** for everything else: chunks immediately before and after the hit at the same heading level are merged into the hit's content, until the merged block hits `max_expanded_tokens`.
+- **Adjacent-sibling merge** for everything else: the chunks immediately before and after the hit are merged into the hit's content. If the hit and those neighbours together are over `max_expanded_tokens`, no neighbour is attached and the hit's own chunk is returned alone.
 
 The score, rank, path, and `match_spans` of the original hit are **preserved**. The new `expanded_from` field tells consumers what range was merged in. Relevance ranking is unchanged — parent retriever only swaps the displayed content, not the order.
 
@@ -134,6 +134,8 @@ The score, rank, path, and `match_spans` of the original hit are **preserved**. 
 | `max_expanded_tokens` | `2000` | If your downstream LLM has a generous context budget (Claude 200K, GPT-4 128K) | If you serve many simultaneous clients and want to bound response size |
 
 **Cap interaction**: `max_expanded_tokens` should be ≤ the embedder's max sequence length for predictability. BGE-M3's max is 8192, so the default 2000 leaves headroom. If you raise it past the embedder cap you risk returning more text than the embedder ever saw at index time.
+
+**Long Japanese text** needs a larger value than the default: groove counts one token per 4 bytes, so a piece of 1,500 characters is about 1,125 tokens, and the piece with both neighbours about 3,400. With `max_expanded_tokens` of about 3,500 such a hit comes with its neighbours; with 2000 it comes alone.
 
 **NULL `token_count` rows**: pre-v0.7.0 indexes have NULL in `chunks.token_count`. Parent retriever falls back to `len(content) / 4` for these rows (matches the indexer's own estimator), so the cap is enforced even on legacy databases. Without this fallback the cap could be silently bypassed (the original codex-found bug is locked in by `tests/search_parent_integration.rs`).
 
