@@ -523,22 +523,43 @@ struct OpenAiEmbeddingItem {
 struct OpenAiCompatibleProvider {
     client: Option<reqwest::blocking::Client>,
     config: OpenAiCompatibleConfig,
+    /// (kuriya 1325) The most inputs the next request holds:
+    /// [`OPENAI_COMPATIBLE_BATCH_SIZE`] until
+    /// [`OpenAiCompatibleProvider::embed_or_split`] finds that the endpoint takes
+    /// fewer. Kept in memory only, and it never goes back up while the process
+    /// lives: a `groove serve` that settled on 16 goes on sending 16 after the
+    /// endpoint's limit was raised, until it is restarted.
+    max_request_inputs: usize,
+    /// (kuriya 1325) Whether the endpoint has accepted any request of this
+    /// provider, a query and the probe included.
+    has_accepted: bool,
 }
 
 /// The one text [`Embedder::probe_before_reset`] sends. Fixed and ASCII, so the
 /// probe carries nothing from the knowledge base.
 pub const ENDPOINT_PROBE_TEXT: &str = "GrooveSeek endpoint probe";
 
+/// The most inputs one request ever holds, and what a provider starts with. An
+/// endpoint that takes fewer is sent fewer once it has refused a request
+/// ([`OpenAiCompatibleProvider::embed_or_split`]).
 const OPENAI_COMPATIBLE_BATCH_SIZE: usize = 64;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 512;
+/// The last failure of a request the endpoint did not answer in time, as
+/// [`AttemptFailure::Retryable`] names it.
+const TIMED_OUT: &str = "timed out";
 
 /// The most `[embedding] max_retries` accepts.
 pub const MAX_EMBEDDING_RETRIES: u32 = 10;
 
-/// An OpenAI-compatible endpoint refused a batch because of what it held:
-/// HTTP 400, 413 or 422. Not retried. The indexer downcasts to this and skips
-/// the file instead of stopping the run; it reads [`EmbedInputRejected::status`]
-/// and never this error's text, which carries the response body.
+/// An OpenAI-compatible endpoint refused a request because of what it held:
+/// HTTP 400, 413 or 422. The same request is never sent again. (kuriya 1325)
+/// The answer does not say whether one input or their number was the trouble,
+/// so a refused request of two or more inputs is cut up and sent in parts
+/// inside the provider ([`OpenAiCompatibleProvider::embed_or_split`]); what
+/// leaves the provider is the refusal of one input sent alone. The indexer
+/// downcasts to this and skips the file instead of stopping the run; it reads
+/// [`EmbedInputRejected::status`] and never this error's text, which carries
+/// the response body.
 #[derive(Debug)]
 pub struct EmbedInputRejected {
     pub status: u16,
@@ -611,10 +632,15 @@ pub(crate) fn body_free_message(error: &anyhow::Error) -> String {
 }
 
 /// (AW-04) Context on an [`EmbedInputRejected`] that came after the endpoint had
-/// accepted earlier batches of the same call. The call still fails and the
+/// accepted other inputs of the same call. The call still fails and the
 /// indexer still finds the [`EmbedInputRejected`] underneath and skips the
-/// file, but [`Embedder::embed_texts`] counts it apart: an accepted batch shows
+/// file, but [`Embedder::embed_texts`] counts it apart: an accepted request shows
 /// the endpoint and model work, so the file is no sign of a wrong configuration.
+///
+/// (kuriya 1325) Inputs are sent in order, a refused request's parts included, so
+/// what was accepted is every input before the refused one: a call whose refused
+/// input is not its first carries this, whichever request that input was first
+/// sent in.
 #[derive(Debug)]
 struct RejectedAfterAccepting {
     accepted_inputs: usize,
@@ -625,7 +651,7 @@ impl fmt::Display for RejectedAfterAccepting {
         write!(
             f,
             "the embedding endpoint accepted the first {} input(s) of this call, \
-             then refused a later batch",
+             then refused the next one",
             self.accepted_inputs
         )
     }
@@ -636,13 +662,13 @@ fn http_status_message(status: u16, snippet: &str) -> String {
     format!("embedding endpoint returned HTTP {status}: {snippet}")
 }
 
-/// How one attempt at a batch failed.
+/// How one attempt at a request failed.
 enum AttemptFailure {
     /// 429, 5xx, a timeout or a failed connection: worth sending again.
     Retryable {
         error: anyhow::Error,
         retry_after: Option<Duration>,
-        /// `HTTP 503`, `timed out` or `connection failed`, for the final message.
+        /// `HTTP 503`, [`TIMED_OUT`] or `connection failed`, for the final message.
         last: String,
     },
     /// Anything else, [`EmbedInputRejected`] included: returned as it is.
@@ -744,6 +770,8 @@ impl OpenAiCompatibleProvider {
         Ok(Self {
             client: None,
             config,
+            max_request_inputs: OPENAI_COMPATIBLE_BATCH_SIZE,
+            has_accepted: false,
         })
     }
 
@@ -765,9 +793,10 @@ impl OpenAiCompatibleProvider {
         Ok(self.client.as_ref().expect("client initialized above"))
     }
 
-    /// Embed `texts` one batch at a time, in order. (feature-70) `after_batch` is called with the
-    /// number of texts in a batch once its vectors have arrived, which is after any retries and the
-    /// waits between them.
+    /// Embed `texts` in as many requests as the endpoint needs, in order. (feature-70)
+    /// `after_batch` is called once per accepted request, with the number of texts in it, when its
+    /// vectors have arrived, which is after any retries and the waits between them. A refused
+    /// request (kuriya 1325) is not reported; the parts it is sent again in are.
     fn embed(
         &mut self,
         texts: &[&str],
@@ -783,24 +812,115 @@ impl OpenAiCompatibleProvider {
         };
 
         let mut embeddings = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(OPENAI_COMPATIBLE_BATCH_SIZE) {
-            match self.embed_batch(batch, model) {
-                Ok(batch_embeddings) => {
-                    embeddings.extend(batch_embeddings);
-                    after_batch(batch.len());
-                }
-                Err(error) if !embeddings.is_empty() && error.is::<EmbedInputRejected>() => {
-                    return Err(error.context(RejectedAfterAccepting {
-                        accepted_inputs: embeddings.len(),
-                    }));
-                }
-                Err(error) => return Err(error),
+        match self.embed_in_requests(&texts, model, &mut embeddings, after_batch) {
+            Ok(_) => Ok(embeddings),
+            Err(error) if !embeddings.is_empty() && error.is::<EmbedInputRejected>() => {
+                let accepted_inputs = embeddings.len();
+                Err(error.context(RejectedAfterAccepting { accepted_inputs }))
             }
+            Err(error) => Err(error),
         }
-        Ok(embeddings)
     }
 
-    /// One batch, sent again on a transient failure (see [`retry_loop`]).
+    /// (kuriya 1325) Send `texts` in order, at most
+    /// [`OpenAiCompatibleProvider::max_request_inputs`] of them per request, appending their
+    /// vectors to `embeddings`. That number is read anew for every request, because one that was
+    /// refused may have lowered it for those after it. Returns the size of the largest request the
+    /// endpoint accepted, 0 for no `texts`.
+    fn embed_in_requests(
+        &mut self,
+        texts: &[&str],
+        model: &str,
+        embeddings: &mut Vec<Vec<f32>>,
+        after_batch: &mut dyn FnMut(usize),
+    ) -> Result<usize> {
+        let mut largest = 0;
+        let mut rest = texts;
+        while !rest.is_empty() {
+            let (request, after) = rest.split_at(rest.len().min(self.max_request_inputs));
+            let accepted = self.embed_or_split(request, model, embeddings, after_batch)?;
+            largest = largest.max(accepted);
+            rest = after;
+        }
+        Ok(largest)
+    }
+
+    /// (kuriya 1325) Send `request`; if the endpoint refuses it ([`EmbedInputRejected`]) and it
+    /// holds two or more inputs, cut it in half and send the halves instead, the left one first,
+    /// each cut again if it is refused as well. Servers limit how many inputs one request may hold
+    /// (Text Embeddings Inference takes 32 unless told otherwise) and answer a longer list with the
+    /// statuses an over-long input gets. The wording that would tell the two apart differs from
+    /// server to server, so it is not looked at. Any other failure is returned as it is: a timeout,
+    /// a 429 or a 5xx that outlasted its retries is not a verdict on the inputs.
+    ///
+    /// - **One input refused alone is a real refusal** and ends the call at once. Every input before
+    ///   it was accepted by then, none after it was sent.
+    /// - **The size that worked is kept.** When every part of a refused request was accepted, its
+    ///   size was the trouble, and no later request of this provider holds more than the largest of
+    ///   those parts did ([`OpenAiCompatibleProvider::max_request_inputs`]). A request that held an
+    ///   input the endpoint refuses alone never gets that far, so it says nothing about the size. The
+    ///   size found is one that worked, not the endpoint's limit: 16 for a limit of 25. Nor does it
+    ///   say what the limit counts: found on inputs whose total length was too much, it holds for
+    ///   short ones too.
+    /// - **While the endpoint has accepted nothing at all**
+    ///   ([`OpenAiCompatibleProvider::has_accepted`]) the first input goes alone, ahead of the rest
+    ///   of the left half. Refused as well, it ends the call: an endpoint that refuses everything --
+    ///   a wrong model name -- costs two requests per file, not the seven that halving 64 down to one
+    ///   input takes. Accepted, its vector is kept and the input is not sent again. It is taken
+    ///   out of the left half, the smaller one when the number is odd, so the right half is what it
+    ///   would have been without it, and so is the size kept.
+    ///
+    /// Each part goes through [`OpenAiCompatibleProvider::embed_batch`] on its own, with its own
+    /// retries, waits and timeout. Cutting `n` inputs takes fewer than `2 * n` requests in all, the
+    /// refused ones included. Returns the size of the largest request accepted.
+    fn embed_or_split(
+        &mut self,
+        request: &[&str],
+        model: &str,
+        embeddings: &mut Vec<Vec<f32>>,
+        after_batch: &mut dyn FnMut(usize),
+    ) -> Result<usize> {
+        let error = match self.embed_batch(request, model) {
+            Ok(vectors) => {
+                self.has_accepted = true;
+                embeddings.extend(vectors);
+                after_batch(request.len());
+                return Ok(request.len());
+            }
+            Err(error) => error,
+        };
+        if request.len() < 2 || !error.is::<EmbedInputRejected>() {
+            return Err(error);
+        }
+
+        let (mut left, right) = request.split_at(request.len() / 2);
+        let mut largest = 0;
+        if !self.has_accepted {
+            let (first, others) = left.split_at(1);
+            largest = self.embed_in_requests(first, model, embeddings, after_batch)?;
+            left = others;
+        }
+        for half in [left, right] {
+            let accepted = self.embed_in_requests(half, model, embeddings, after_batch)?;
+            largest = largest.max(accepted);
+        }
+
+        // Every part was accepted. A part cut up in its turn may have lowered the size already.
+        if largest < self.max_request_inputs {
+            self.max_request_inputs = largest;
+            eprintln!(
+                "The embedding endpoint refused a request of {} inputs and accepted {largest}; \
+                 sending at most {largest} per request from now on",
+                request.len()
+            );
+        }
+        Ok(largest)
+    }
+
+    /// One request, sent again on a transient failure (see [`retry_loop`]). (kuriya 1325) When
+    /// the last failure is a timeout and the request held several inputs, the error also says how
+    /// many, and names the setting that gives them more time: the server may only be slow, and a
+    /// timeout is not cut up the way a refusal is.
     fn embed_batch(&mut self, texts: &[&str], model: &str) -> Result<Vec<Vec<f32>>> {
         let max_retries = self.config.max_retries;
         let mut sleep = std::thread::sleep;
@@ -809,12 +929,29 @@ impl OpenAiCompatibleProvider {
             sleep: &mut sleep,
             jitter: &mut jitter,
         };
-        retry_loop(max_retries, &mut backoff, || {
-            self.send_batch_once(texts, model)
-        })
+        let mut timed_out = false;
+        let result = retry_loop(max_retries, &mut backoff, || {
+            let attempt = self.send_batch_once(texts, model);
+            timed_out = matches!(
+                &attempt,
+                Err(AttemptFailure::Retryable { last, .. }) if last == TIMED_OUT
+            );
+            attempt
+        });
+        if timed_out && texts.len() > 1 {
+            return result.with_context(|| {
+                format!(
+                    "a request of {} inputs timed out after {:?}; if the endpoint is slow, raise \
+                     [embedding] timeout_seconds",
+                    texts.len(),
+                    self.config.timeout
+                )
+            });
+        }
+        result
     }
 
-    /// Send one batch once and check the answer. How a failure is classified
+    /// Send one request once and check the answer. How a failure is classified
     /// decides whether [`retry_loop`] sends it again.
     fn send_batch_once(
         &mut self,
@@ -845,7 +982,7 @@ impl OpenAiCompatibleProvider {
             Ok(response) => response,
             Err(error) => {
                 let last = if error.is_timeout() {
-                    Some("timed out")
+                    Some(TIMED_OUT)
                 } else if error.is_connect() {
                     Some("connection failed")
                 } else {
@@ -913,7 +1050,7 @@ impl OpenAiCompatibleProvider {
                         AttemptFailure::Retryable {
                             error,
                             retry_after,
-                            last: "timed out".to_string(),
+                            last: TIMED_OUT.to_string(),
                         }
                     } else {
                         AttemptFailure::Fatal(error)
@@ -1316,8 +1453,10 @@ fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusClass {
     Success,
-    /// 400 / 413 / 422: the input was refused; not retried, and the indexer
-    /// skips the file.
+    /// 400 / 413 / 422: what the request held was refused; not retried as it
+    /// is. A request of several inputs is cut up
+    /// ([`OpenAiCompatibleProvider::embed_or_split`]); for one input the
+    /// indexer skips the file.
     InputRejected,
     /// 429 and 5xx: retried.
     Retryable,
@@ -1465,7 +1604,7 @@ impl Embedder {
     }
 
     /// How many [`Embedder::embed_texts`] calls the endpoint refused only after
-    /// accepting an earlier batch of the same call (AW-04). Such a file is
+    /// accepting an earlier request of the same call (AW-04). Such a file is
     /// skipped like any refused one, but it is not counted as a sign the
     /// configuration is wrong: the endpoint did answer.
     pub(crate) fn documents_refused_after_accepting(&self) -> u64 {
@@ -2391,6 +2530,416 @@ mod tests {
         assert_eq!(body["model"], "query-model");
         assert_eq!(body["input"], serde_json::json!(["first", "second"]));
         handle.join().expect("mock server thread");
+    }
+
+    /// An endpoint that answers until it is dropped and records how many inputs each request held.
+    /// It refuses a request with the status line `refuse` returns for its inputs, or embeds it
+    /// with [`numbered_vector`]. Only for a client that waits for its answers: a connection
+    /// closed before its headers ends the server, which is how `Drop` stops it.
+    struct SizedMock {
+        endpoint: String,
+        addr: std::net::SocketAddr,
+        sizes: Arc<Mutex<Vec<usize>>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl SizedMock {
+        fn start(refuse: impl Fn(&[String]) -> Option<&'static str> + Send + 'static) -> SizedMock {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().expect("mock server address");
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let recorded = sizes.clone();
+            let handle = thread::spawn(move || {
+                loop {
+                    let (mut stream, _) = listener.accept().expect("accept mock request");
+                    let Some(request) = try_read_http_request(&mut stream) else {
+                        return;
+                    };
+                    let (_, body) = request.split_once("\r\n\r\n").expect("HTTP body");
+                    let body: serde_json::Value = serde_json::from_str(body).expect("request JSON");
+                    let inputs: Vec<String> =
+                        serde_json::from_value(body["input"].clone()).expect("input array");
+                    recorded.lock().expect("sizes lock").push(inputs.len());
+                    if let Some(status) = refuse(&inputs) {
+                        write_http_response(&mut stream, status, r#"{"error":"SECRET-BODY"}"#);
+                        continue;
+                    }
+                    let data: Vec<serde_json::Value> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, text)| {
+                            serde_json::json!({ "embedding": numbered_vector(text), "index": index })
+                        })
+                        .collect();
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::json!({ "data": data }).to_string(),
+                    );
+                }
+            });
+            SizedMock {
+                endpoint: format!("http://{addr}/v1/embeddings"),
+                addr,
+                sizes,
+                handle: Some(handle),
+            }
+        }
+
+        /// An endpoint that refuses more than `limit` inputs with a 422.
+        fn with_limit(limit: usize) -> SizedMock {
+            SizedMock::start(move |inputs| {
+                (inputs.len() > limit).then_some("422 Unprocessable Entity")
+            })
+        }
+
+        fn embedder(&self) -> Embedder {
+            Embedder::with_settings(EmbeddingSettings::openai_compatible(openai_config(
+                self.endpoint.clone(),
+                2,
+                Duration::from_secs(10),
+            )))
+            .expect("build embedder")
+        }
+
+        /// The sizes of the requests since the last call, in the order they arrived.
+        fn take_sizes(&self) -> Vec<usize> {
+            std::mem::take(&mut *self.sizes.lock().expect("sizes lock"))
+        }
+    }
+
+    impl Drop for SizedMock {
+        fn drop(&mut self) {
+            drop(std::net::TcpStream::connect(self.addr));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// `text-0`, `text-1`, ...: inputs [`numbered_vector`] gives a direction of their own.
+    fn numbered_texts(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("text-{n}")).collect()
+    }
+
+    /// The vector [`SizedMock`] answers `text-<n>` with, before groove scales it to unit length.
+    fn numbered_vector(text: &str) -> Vec<f32> {
+        let n: u16 = text
+            .strip_prefix("text-")
+            .and_then(|n| n.parse().ok())
+            .expect("an input of numbered_texts");
+        vec![1.0, f32::from(n)]
+    }
+
+    /// The vectors a call over `texts` must return, in the order of `texts`.
+    fn numbered_vectors(texts: &[String]) -> Vec<Vec<f32>> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let mut vector = numbered_vector(text);
+                normalize_embedding(&mut vector, index).expect("a vector with a length");
+                vector
+            })
+            .collect()
+    }
+
+    fn as_refs(texts: &[String]) -> Vec<&str> {
+        texts.iter().map(String::as_str).collect()
+    }
+
+    /// (kuriya 1325) An endpoint that takes fewer inputs than one request holds: the refused
+    /// request is cut in half until it is accepted, every vector stays with its input, each
+    /// accepted request is reported with its size, and what follows -- in the same call and in the
+    /// next one -- holds no more than the largest part that was accepted.
+    ///
+    /// The first request of a provider that has had nothing accepted is followed by its first
+    /// input alone, hence the 1 after it; the size kept is that of the halves all the same.
+    ///
+    /// Red if the size is not remembered, if the right half is sent first, or if the input sent
+    /// alone is sent again with its half.
+    #[test]
+    fn openai_compatible_cuts_a_refused_request_and_keeps_the_size_that_worked() {
+        // (limit, inputs of the first call, its requests up to the size being known, that size)
+        let cases: [(usize, usize, &[usize], usize); 13] = [
+            (32, 64, &[64, 1, 31, 32], 32),
+            (32, 100, &[64, 1, 31, 32], 32),
+            (32, 40, &[40, 1, 19, 20], 20),
+            (32, 33, &[33, 1, 15, 17], 17),
+            (25, 64, &[64, 1, 31, 15, 16], 16),
+            (25, 100, &[64, 1, 31, 15, 16], 16),
+            (20, 64, &[64, 1, 31, 15, 16], 16),
+            (20, 100, &[64, 1, 31, 15, 16], 16),
+            (10, 64, &[64, 1, 31, 15, 7, 8], 8),
+            (10, 100, &[64, 1, 31, 15, 7, 8], 8),
+            (2, 3, &[3, 1, 2], 2),
+            (1, 64, &[64, 1, 31, 15, 7, 3, 1, 2, 1, 1], 1),
+            (1, 100, &[64, 1, 31, 15, 7, 3, 1, 2, 1, 1], 1),
+        ];
+        for (limit, count, learning, size) in cases {
+            let case = format!("limit {limit}, {count} inputs");
+            let mock = SizedMock::with_limit(limit);
+            let mut embedder = mock.embedder();
+            let texts = numbered_texts(count);
+
+            let mut slices = Vec::new();
+            let vectors = embedder
+                .embed_texts_observed(&as_refs(&texts), &mut |pieces| slices.push(pieces))
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(vectors, numbered_vectors(&texts), "{case}");
+
+            let sent = mock.take_sizes();
+            assert_eq!(&sent[..learning.len()], learning, "{case}: {sent:?}");
+            let after = &sent[learning.len()..];
+            assert!(after.iter().all(|&n| n <= size), "{case}: {sent:?}");
+            let accepted: Vec<usize> = sent.iter().copied().filter(|&n| n <= limit).collect();
+            assert_eq!(slices, accepted, "{case}: reported per accepted request");
+            assert_eq!(slices.iter().sum::<usize>(), count, "{case}: {slices:?}");
+
+            // The next call starts at that size: no request of it is refused.
+            let texts = numbered_texts(40);
+            let vectors = embedder
+                .embed_texts(&as_refs(&texts))
+                .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert_eq!(vectors, numbered_vectors(&texts), "{case}");
+            let expected: Vec<usize> = texts.chunks(size).map(<[String]>::len).collect();
+            assert_eq!(mock.take_sizes(), expected, "{case}: the next call");
+        }
+    }
+
+    /// (kuriya 1325) What a 100-piece file costs in full at the three kinds of limit.
+    ///
+    /// Red if the part of the call that is not yet sent does not follow the size just learnt.
+    #[test]
+    fn openai_compatible_sends_the_rest_of_the_call_at_the_learnt_size() {
+        let ones = |count: usize| vec![1; count];
+        let cases: [(usize, Vec<usize>); 3] = [
+            (32, vec![64, 1, 31, 32, 32, 4]),
+            (25, vec![64, 1, 31, 15, 16, 16, 16, 16, 16, 4]),
+            (1, [vec![64, 1, 31, 15, 7, 3, 1, 2], ones(98)].concat()),
+        ];
+        for (limit, expected) in cases {
+            let mock = SizedMock::with_limit(limit);
+            let texts = numbered_texts(100);
+            mock.embedder()
+                .embed_texts(&as_refs(&texts))
+                .expect("embed 100 inputs");
+            assert_eq!(mock.take_sizes(), expected, "limit {limit}");
+        }
+    }
+
+    /// (kuriya 1325) One input the endpoint refuses even alone fails the call, as it did before,
+    /// and says nothing about how many inputs a request may hold: the next call sends its 40 in
+    /// one request.
+    ///
+    /// Red if a request that failed because of the input in it lowers the size.
+    #[test]
+    fn openai_compatible_one_refused_input_does_not_lower_the_size() {
+        let mock = SizedMock::start(|inputs| {
+            inputs
+                .iter()
+                .any(|text| text == "text-20")
+                .then_some("413 Payload Too Large")
+        });
+        let mut embedder = mock.embedder();
+        let texts = numbered_texts(40);
+        let mut slices = Vec::new();
+        let error = embedder
+            .embed_texts_observed(&as_refs(&texts), &mut |pieces| slices.push(pieces))
+            .expect_err("text-20 is refused");
+        assert_eq!(mock.take_sizes(), [40, 1, 19, 20, 10, 5, 2, 1]);
+        assert_eq!(slices, [1, 19]);
+        assert_eq!(
+            error.downcast_ref::<EmbedInputRejected>().map(|r| r.status),
+            Some(413)
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<RejectedAfterAccepting>()
+                .map(|r| r.accepted_inputs),
+            Some(20),
+            "{error:#}"
+        );
+        assert_eq!(embedder.documents_refused_after_accepting(), 1);
+        assert_eq!(embedder.documents_embedded(), 0);
+
+        let good: Vec<String> = (100..140).map(|n| format!("text-{n}")).collect();
+        let vectors = embedder.embed_texts(&as_refs(&good)).expect("no text-20");
+        assert_eq!(vectors, numbered_vectors(&good));
+        assert_eq!(mock.take_sizes(), [40]);
+    }
+
+    /// (kuriya 1325) A refused input under a limit that was already found: the size stays what the
+    /// limit made it, not what was left when the refused input was found.
+    #[test]
+    fn openai_compatible_one_refused_input_leaves_a_learnt_size_alone() {
+        let mock = SizedMock::start(|inputs| {
+            (inputs.len() > 32 || inputs.iter().any(|text| text == "text-20"))
+                .then_some("422 Unprocessable Entity")
+        });
+        let mut embedder = mock.embedder();
+        let good: Vec<String> = (100..164).map(|n| format!("text-{n}")).collect();
+        embedder.embed_texts(&as_refs(&good)).expect("no text-20");
+        assert_eq!(mock.take_sizes(), [64, 1, 31, 32]);
+
+        embedder
+            .embed_texts(&as_refs(&numbered_texts(40)))
+            .expect_err("text-20 is refused");
+        assert_eq!(mock.take_sizes(), [32, 16, 16, 8, 4, 4, 2, 1]);
+
+        embedder.embed_texts(&as_refs(&good)).expect("no text-20");
+        assert_eq!(mock.take_sizes(), [32, 32]);
+    }
+
+    /// (kuriya 1325) While the endpoint has accepted nothing, a refused request is followed by its
+    /// first input alone and, that refused as well, the call is given up: two requests, which is
+    /// what a wrong model name costs per file. Once anything was accepted the first input gets no
+    /// request of its own ahead of the halves.
+    ///
+    /// Red if the first input is not sent alone (seven requests), or still is after an accepted
+    /// request.
+    #[test]
+    fn openai_compatible_gives_up_after_two_requests_while_nothing_was_accepted() {
+        let refusing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let switch = refusing.clone();
+        let mock = SizedMock::start(move |_| {
+            switch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some("400 Bad Request")
+        });
+        let mut embedder = mock.embedder();
+        let texts = numbered_texts(100);
+        for _ in 0..2 {
+            let error = embedder
+                .embed_texts(&as_refs(&texts))
+                .expect_err("everything is refused");
+            assert_eq!(mock.take_sizes(), [64, 1]);
+            assert!(error.is::<EmbedInputRejected>(), "{error:#}");
+            assert!(!error.is::<RejectedAfterAccepting>(), "{error:#}");
+        }
+        embedder
+            .embed_texts(&["text-0"])
+            .expect_err("everything is refused");
+        assert_eq!(mock.take_sizes(), [1], "one input is never sent twice");
+
+        refusing.store(false, std::sync::atomic::Ordering::SeqCst);
+        embedder.embed_single("text-0").expect("accepted now");
+        refusing.store(true, std::sync::atomic::Ordering::SeqCst);
+        mock.take_sizes();
+        let error = embedder
+            .embed_texts(&as_refs(&texts))
+            .expect_err("everything is refused again");
+        assert_eq!(mock.take_sizes(), [64, 32, 16, 8, 4, 2, 1]);
+        assert!(!error.is::<RejectedAfterAccepting>(), "{error:#}");
+    }
+
+    /// (kuriya 1325) 400, 413 and 422 are what servers answer an over-long list of inputs with, so
+    /// each is cut. Any other answer is not about the inputs and is returned as it is.
+    ///
+    /// Red if one of the three is left out, or if a 401 or a 404 is cut too.
+    #[test]
+    fn openai_compatible_cuts_a_request_only_on_400_413_and_422() {
+        for status in [
+            "400 Bad Request",
+            "413 Payload Too Large",
+            "422 Unprocessable Entity",
+        ] {
+            let mock = SizedMock::start(move |inputs| (inputs.len() > 32).then_some(status));
+            let texts = numbered_texts(64);
+            let vectors = mock
+                .embedder()
+                .embed_texts(&as_refs(&texts))
+                .unwrap_or_else(|e| panic!("{status}: {e:#}"));
+            assert_eq!(vectors, numbered_vectors(&texts), "{status}");
+            assert_eq!(mock.take_sizes(), [64, 1, 31, 32], "{status}");
+        }
+        for status in [
+            "401 Unauthorized",
+            "404 Not Found",
+            "503 Service Unavailable",
+        ] {
+            let mock = SizedMock::start(move |inputs| (inputs.len() > 32).then_some(status));
+            let error = mock
+                .embedder()
+                .embed_texts(&as_refs(&numbered_texts(64)))
+                .expect_err(status);
+            assert_eq!(mock.take_sizes(), [64], "{status}");
+            assert!(!error.is::<EmbedInputRejected>(), "{status}: {error:#}");
+            assert!(
+                error.to_string().contains(&status[..3]),
+                "{status}: {error:#}"
+            );
+        }
+    }
+
+    /// (kuriya 1325) `groove tune` sends its whole golden set in one call, on the query side: more
+    /// queries than the endpoint takes at once are embedded all the same, each with its own vector.
+    ///
+    /// Red if only the document side cuts a refused request.
+    #[test]
+    fn tune_embeds_more_golden_queries_than_the_endpoint_takes_at_once() {
+        let mock = SizedMock::with_limit(32);
+        let texts = numbered_texts(40);
+        let golden = crate::eval::GoldenSet {
+            defaults: None,
+            queries: texts
+                .iter()
+                .map(|text| crate::eval::GoldenQuery {
+                    id: None,
+                    query: text.clone(),
+                    expected: vec![crate::eval::ExpectedHit {
+                        path: "a.md".to_string(),
+                        heading: None,
+                    }],
+                    tags: None,
+                })
+                .collect(),
+        };
+        let vectors = crate::tune::embed_usable_queries(&mut mock.embedder(), &golden)
+            .expect("40 queries against a limit of 32");
+        assert_eq!(vectors, numbered_vectors(&texts));
+        assert_eq!(mock.take_sizes(), [40, 1, 19, 20]);
+    }
+
+    /// (kuriya 1325) A request of several inputs that ran out of time names how many it held and
+    /// the setting to raise, on the CLI and in an MCP reply. Not a request of one input, which
+    /// cannot be made smaller, and not a failure that is no timeout.
+    ///
+    /// Red if the sentence is missing, if [`body_free_message`] drops it, or if it is added to
+    /// every failure.
+    #[test]
+    fn a_timed_out_request_of_several_inputs_names_its_size_and_the_timeout_setting() {
+        let answer = r#"{"data":[]}"#;
+        let failure = |status: &str, delay: Duration, timeout: Duration, texts: &[&str]| {
+            let (endpoint, _captured, handle) = mock_embedding_server(status, answer, delay);
+            let mut embedder = Embedder::with_settings(EmbeddingSettings::openai_compatible(
+                openai_config(endpoint, 2, timeout),
+            ))
+            .expect("build embedder");
+            let error = embedder.embed_texts(texts).expect_err("the request fails");
+            handle.join().expect("mock server thread");
+            error
+        };
+        let slow = Duration::from_millis(600);
+        let short = Duration::from_millis(200);
+
+        let several = failure("200 OK", slow, short, &["a", "b", "c"]);
+        for message in [format!("{several:#}"), body_free_message(&several)] {
+            assert!(message.contains("3 inputs"), "{message}");
+            assert!(message.contains("[embedding] timeout_seconds"), "{message}");
+            assert!(message.contains("embedding request failed: "), "{message}");
+            assert!(message.is_ascii(), "{message}");
+        }
+
+        let one = failure("200 OK", slow, short, &["a"]);
+        assert!(!format!("{one:#}").contains("timeout_seconds"), "{one:#}");
+        let busy = failure(
+            "503 Service Unavailable",
+            Duration::ZERO,
+            Duration::from_secs(10),
+            &["a", "b", "c"],
+        );
+        assert!(!format!("{busy:#}").contains("timeout_seconds"), "{busy:#}");
     }
 
     #[test]
