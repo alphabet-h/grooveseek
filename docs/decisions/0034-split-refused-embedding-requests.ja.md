@@ -112,8 +112,9 @@ skip する」の 1 つである。ADR-0025 の残りはそのまま: 他の失�
   再試行し、だめなら失敗にする。
 - **timeout のエラーは、上げる設定を名指しする。** 入力が 2 つ以上の request の最後の試行が timeout だった時は、
   エラーに
-  `a request of <n> inputs timed out after <time>; if the endpoint is slow, raise [embedding] timeout_seconds`
-  も入る。コマンドラインにも MCP の応答にも出る。
+  `a request of <n> inputs timed out; if the endpoint is slow, raise [embedding] timeout_seconds (now <time>)`
+  も入る。コマンドラインにも MCP の応答にも出る。OS が接続の確立を諦めた時は、この timeout に
+  数えない: request は送られておらず、時間を延ばしても直らない。
 - **大きさが下がった時は、stderr に 1 行出す。** 例:
   `The embedding endpoint refused a request of 64 inputs and accepted 32; sending at most 32 per request from now on`。
   載せるのは数だけで、endpoint の答えは載せない。provider のモデルを名指しする行と同じく、`--quiet` でも
@@ -135,7 +136,8 @@ skip する」の 1 つである。ADR-0025 の残りはそのまま: 他の失�
   <!-- via: sums of the request sequences in the unit tests openai_compatible_sends_the_rest_of_the_call_at_the_learnt_size and openai_compatible_cuts_a_refused_request_and_keeps_the_size_that_worked -->
 - **断られ続けるファイルは、今までどおり毎回の run で送り直され、費用は request 1 つより増える。**
   断られた chunk より前の部分は受け付けられ、課金のあるサービスなら課金され、捨てられる。64 chunk の
-  最後の 1 つが断られるファイルでは、run ごとに最大 14 の request になる (規則から数えた値)。
+  最後の 1 つが断られるファイルでは、run ごとの request は、サーバが 1 つの request で 32 入力以上を
+  受けるなら 14、10 までなら 18、1 つずつしか受けないなら 70 になる (規則から数えた値)。
 - **覚える大きさは通った大きさで、サーバの上限ではない。** 上限が 25 なら 16 になる。最初に断られた
   request にもよる: 上限が 32 でも、最初のファイルが 40 chunk なら 20 になる。上限が長さの合計に
   かかっている時は、長い chunk で決まった大きさを短い chunk にも使う。endpoint が関係の無い理由で

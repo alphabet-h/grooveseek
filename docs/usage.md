@@ -146,8 +146,8 @@ a daemon retries it holds the embedder, so searches wait with it; set
 Inputs are cut to `max_input_chars` characters first. Japanese text can take
 more than one token per character, so a server with an 8192-token limit may
 still refuse 8000 characters; lower `max_input_chars` if the warnings name many
-files. A refused file is sent again on every run, the inputs the endpoint
-accepts included, and a paid endpoint charges for those each time. A refused
+files. A refused file is sent again on every run. The inputs before the refused
+one are accepted again each time, and a paid endpoint charges for them. A refused
 Markdown file also counts as not read when the keys `groove-schema.toml`
 declares have changed, so while the endpoint keeps refusing it the new
 declared-field set is not recorded, and search refuses `fields` / `fields_not`

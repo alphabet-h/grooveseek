@@ -213,6 +213,7 @@ fn index_quiet_still_says_which_size_it_settled_on() {
     );
     assert_eq!(size_lines(&stderr).len(), 1, "{stderr}");
     assert!(!stderr.contains("  a.txt"), "{stderr}");
+    assert!(!stderr.contains("  indexed:"), "{stderr}");
     assert_dir_empty(&fx.cache);
 }
 
@@ -413,4 +414,57 @@ fn index_names_the_timeout_setting_when_a_request_of_many_inputs_times_out() {
         "{stderr}"
     );
     assert_dir_empty(&fx.cache);
+}
+
+/// Only the last attempt decides whether the timeout setting is named. A request that timed out and
+/// was then answered 503 until the retries ran out points at the server, not at the setting; one
+/// answered 503 first and out of time at the end points at the setting.
+///
+/// Red if an earlier timeout is remembered, or if only the first attempt is looked at.
+#[test]
+fn index_names_the_timeout_setting_only_when_the_last_attempt_timed_out() {
+    for (name, stalls_first, last) in [
+        ("stall-503", true, "(last: HTTP 503)"),
+        ("503-stall", false, "(last: timed out)"),
+    ] {
+        let a = txt("alder", 3, None);
+        let fx = fixture(
+            &format!("groove-1325-{name}"),
+            &[("a.txt", a.as_str())],
+            &format!("max_retries = 1\n{TXT}"),
+        );
+        // Short enough to wait for, long enough that the 503 always arrives in time.
+        let config = std::fs::read_to_string(&fx.config).expect("read groove.toml");
+        assert!(config.contains("timeout_seconds = 15\n"), "{config}");
+        std::fs::write(
+            &fx.config,
+            config.replace("timeout_seconds = 15\n", "timeout_seconds = 3\n"),
+        )
+        .expect("write groove.toml");
+        let first = AtomicBool::new(true);
+        fx.answer_with(move |req| {
+            if first.swap(false, Ordering::SeqCst) == stalls_first {
+                MockReply {
+                    response: default_response(req, DIM),
+                    headers: Vec::new(),
+                    stall_body: true,
+                    truncate_body: false,
+                    framing: Framing::Exact,
+                }
+            } else {
+                reply(503, &[("Retry-After", "0")])
+            }
+        });
+        let out = fx.run_index();
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success(), "{name}: {stderr}");
+        assert_eq!(sizes_since(&fx, 0), [3, 3], "{name}: {stderr}");
+        assert!(stderr.contains(last), "{name}: {stderr}");
+        assert_eq!(
+            stderr.contains("[embedding] timeout_seconds"),
+            !stalls_first,
+            "{name}: {stderr}"
+        );
+        assert_dir_empty(&fx.cache);
+    }
 }

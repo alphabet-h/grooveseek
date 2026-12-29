@@ -136,8 +136,10 @@ and keeps, and the two rules by which a run fails.
   it.
 - **A timeout names the setting to raise.** When the last attempt at a request
   of two or more inputs timed out, the error also says
-  `a request of <n> inputs timed out after <time>; if the endpoint is slow, raise [embedding] timeout_seconds`,
-  on the command line and in MCP replies.
+  `a request of <n> inputs timed out; if the endpoint is slow, raise [embedding] timeout_seconds (now <time>)`,
+  on the command line and in MCP replies. When the operating system gives up on
+  making the connection, that is not such a timeout: no request was sent, and
+  more time would not help.
 - **One line on stderr** says when the size goes down, for example
   `The embedding endpoint refused a request of 64 inputs and accepted 32; sending at most 32 per request from now on`.
   It holds numbers only, nothing of the endpoint's answer. Like the line that
@@ -163,7 +165,9 @@ and keeps, and the two rules by which a run fails.
 - **A file that stays refused is sent again on every run**, as before, but it
   now costs more than one request. The parts before the refused chunk are
   accepted, billed if the service bills, and thrown away. With 64 chunks and the
-  last one refused that is up to 14 requests per run (counted from the rule).
+  last one refused that is 14 requests per run if the server takes 32 or more
+  inputs per request, 18 if it takes 10, and 70 if it takes one at a time
+  (counted from the rule).
 - **The size kept is one that worked, not the server's limit.** It is 16 for a
   limit of 25, and it depends on the request that was refused first: with a
   limit of 32, a first file of 40 chunks leaves it at 20. If the limit is on the

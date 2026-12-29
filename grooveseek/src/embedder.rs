@@ -854,7 +854,8 @@ impl OpenAiCompatibleProvider {
     /// a 429 or a 5xx that outlasted its retries is not a verdict on the inputs.
     ///
     /// - **One input refused alone is a real refusal** and ends the call at once. Every input before
-    ///   it was accepted by then, none after it was sent.
+    ///   it was accepted by then. None after it was: those went out only inside the requests that
+    ///   were refused on the way down, and nothing more is sent.
     /// - **The size that worked is kept.** When every part of a refused request was accepted, its
     ///   size was the trouble, and no later request of this provider holds more than the largest of
     ///   those parts did ([`OpenAiCompatibleProvider::max_request_inputs`]). A request that held an
@@ -868,7 +869,9 @@ impl OpenAiCompatibleProvider {
     ///   a wrong model name -- costs two requests per file, not the seven that halving 64 down to one
     ///   input takes. Accepted, its vector is kept and the input is not sent again. It is taken
     ///   out of the left half, the smaller one when the number is odd, so the right half is what it
-    ///   would have been without it, and so is the size kept.
+    ///   would have been without it. For a request of 64 the size kept is the same as well. For
+    ///   another number of inputs it can come out lower or higher, because the left half is cut in
+    ///   other places; it is still a size that worked.
     ///
     /// Each part goes through [`OpenAiCompatibleProvider::embed_batch`] on its own, with its own
     /// retries, waits and timeout. Cutting `n` inputs takes fewer than `2 * n` requests in all, the
@@ -920,7 +923,8 @@ impl OpenAiCompatibleProvider {
     /// One request, sent again on a transient failure (see [`retry_loop`]). (kuriya 1325) When
     /// the last failure is a timeout and the request held several inputs, the error also says how
     /// many, and names the setting that gives them more time: the server may only be slow, and a
-    /// timeout is not cut up the way a refusal is.
+    /// timeout is not cut up the way a refusal is. It gives the value of the setting and not the
+    /// time that passed, because the operating system can end an open connection sooner.
     fn embed_batch(&mut self, texts: &[&str], model: &str) -> Result<Vec<Vec<f32>>> {
         let max_retries = self.config.max_retries;
         let mut sleep = std::thread::sleep;
@@ -941,8 +945,8 @@ impl OpenAiCompatibleProvider {
         if timed_out && texts.len() > 1 {
             return result.with_context(|| {
                 format!(
-                    "a request of {} inputs timed out after {:?}; if the endpoint is slow, raise \
-                     [embedding] timeout_seconds",
+                    "a request of {} inputs timed out; if the endpoint is slow, raise [embedding] \
+                     timeout_seconds (now {:?})",
                     texts.len(),
                     self.config.timeout
                 )
@@ -981,10 +985,12 @@ impl OpenAiCompatibleProvider {
         let mut response = match builder.send() {
             Ok(response) => response,
             Err(error) => {
-                let last = if error.is_timeout() {
-                    Some(TIMED_OUT)
-                } else if error.is_connect() {
+                // `is_timeout` holds for a connection the operating system gave up on too, and
+                // no request was sent on that one.
+                let last = if error.is_connect() {
                     Some("connection failed")
+                } else if error.is_timeout() {
+                    Some(TIMED_OUT)
                 } else {
                     None
                 };
@@ -2532,7 +2538,8 @@ mod tests {
         handle.join().expect("mock server thread");
     }
 
-    /// An endpoint that answers until it is dropped and records how many inputs each request held.
+    /// An endpoint that answers until it is dropped and records how many inputs each request held
+    /// and which model it named.
     /// It refuses a request with the status line `refuse` returns for its inputs, or embeds it
     /// with [`numbered_vector`]. Only for a client that waits for its answers: a connection
     /// closed before its headers ends the server, which is how `Drop` stops it.
@@ -2540,6 +2547,7 @@ mod tests {
         endpoint: String,
         addr: std::net::SocketAddr,
         sizes: Arc<Mutex<Vec<usize>>>,
+        models: Arc<Mutex<Vec<String>>>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -2548,7 +2556,8 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
             let addr = listener.local_addr().expect("mock server address");
             let sizes = Arc::new(Mutex::new(Vec::new()));
-            let recorded = sizes.clone();
+            let models = Arc::new(Mutex::new(Vec::new()));
+            let (recorded, recorded_models) = (sizes.clone(), models.clone());
             let handle = thread::spawn(move || {
                 loop {
                     let (mut stream, _) = listener.accept().expect("accept mock request");
@@ -2560,6 +2569,11 @@ mod tests {
                     let inputs: Vec<String> =
                         serde_json::from_value(body["input"].clone()).expect("input array");
                     recorded.lock().expect("sizes lock").push(inputs.len());
+                    let model = body["model"].as_str().expect("model name");
+                    recorded_models
+                        .lock()
+                        .expect("models lock")
+                        .push(model.to_string());
                     if let Some(status) = refuse(&inputs) {
                         write_http_response(&mut stream, status, r#"{"error":"SECRET-BODY"}"#);
                         continue;
@@ -2582,6 +2596,7 @@ mod tests {
                 endpoint: format!("http://{addr}/v1/embeddings"),
                 addr,
                 sizes,
+                models,
                 handle: Some(handle),
             }
         }
@@ -2605,6 +2620,11 @@ mod tests {
         /// The sizes of the requests since the last call, in the order they arrived.
         fn take_sizes(&self) -> Vec<usize> {
             std::mem::take(&mut *self.sizes.lock().expect("sizes lock"))
+        }
+
+        /// The model each request so far named, in the order they arrived.
+        fn models(&self) -> Vec<String> {
+            self.models.lock().expect("models lock").clone()
         }
     }
 
@@ -2654,14 +2674,17 @@ mod tests {
     /// next one -- holds no more than the largest part that was accepted.
     ///
     /// The first request of a provider that has had nothing accepted is followed by its first
-    /// input alone, hence the 1 after it; the size kept is that of the halves all the same.
+    /// input alone, hence the 1 after it. That can change the size kept: 9 and 10 inputs against
+    /// a limit of 3 keep 3 and 2, where the halves alone would keep 2 and 3. In every other row
+    /// the size is the one the halves alone would keep.
     ///
-    /// Red if the size is not remembered, if the right half is sent first, or if the input sent
-    /// alone is sent again with its half.
+    /// Red if the size is not remembered, if the right half is sent first, if the input sent
+    /// alone is sent again with its half, or if the size goes back up: 64 inputs against a limit
+    /// of 3 learn 2 inside a part of which 3 were accepted at once.
     #[test]
     fn openai_compatible_cuts_a_refused_request_and_keeps_the_size_that_worked() {
         // (limit, inputs of the first call, its requests up to the size being known, that size)
-        let cases: [(usize, usize, &[usize], usize); 13] = [
+        let cases: [(usize, usize, &[usize], usize); 16] = [
             (32, 64, &[64, 1, 31, 32], 32),
             (32, 100, &[64, 1, 31, 32], 32),
             (32, 40, &[40, 1, 19, 20], 20),
@@ -2672,6 +2695,9 @@ mod tests {
             (20, 100, &[64, 1, 31, 15, 16], 16),
             (10, 64, &[64, 1, 31, 15, 7, 8], 8),
             (10, 100, &[64, 1, 31, 15, 7, 8], 8),
+            (3, 9, &[9, 1, 3, 5, 2, 3], 3),
+            (3, 10, &[10, 1, 4, 2, 2], 2),
+            (3, 64, &[64, 1, 31, 15, 7, 3, 4, 2, 2], 2),
             (2, 3, &[3, 1, 2], 2),
             (1, 64, &[64, 1, 31, 15, 7, 3, 1, 2, 1, 1], 1),
             (1, 100, &[64, 1, 31, 15, 7, 3, 1, 2, 1, 1], 1),
@@ -2725,6 +2751,35 @@ mod tests {
                 .embed_texts(&as_refs(&texts))
                 .expect("embed 100 inputs");
             assert_eq!(mock.take_sizes(), expected, "limit {limit}");
+        }
+    }
+
+    /// (kuriya 1325) An endpoint that limits the summed length of the inputs, not their number: a
+    /// size learnt on short inputs is lowered again when long ones follow, and stays there when
+    /// short ones come back.
+    ///
+    /// Red if the size is learnt only once, or if it goes back up.
+    #[test]
+    fn openai_compatible_lowers_a_learnt_size_again_when_longer_inputs_need_it() {
+        let mock = SizedMock::start(|inputs| {
+            let length: usize = inputs.iter().map(String::len).sum();
+            (length > 1000).then_some("413 Payload Too Large")
+        });
+        let mut embedder = mock.embedder();
+        // Zeros in front of the number: 30 and 100 characters each, so 33 and 10 fit at once.
+        let short: Vec<String> = (0..64).map(|n| format!("text-{n:025}")).collect();
+        let long: Vec<String> = (0..64).map(|n| format!("text-{n:095}")).collect();
+        for (texts, sent) in [
+            (&short, vec![64, 1, 31, 32]),
+            (&long, vec![32, 16, 8, 8, 8, 8, 8, 8, 8, 8]),
+            (&long, vec![8; 8]),
+            (&short, vec![8; 8]),
+        ] {
+            let vectors = embedder
+                .embed_texts(&as_refs(texts))
+                .expect("every input fits");
+            assert_eq!(vectors, numbered_vectors(texts));
+            assert_eq!(mock.take_sizes(), sent);
         }
     }
 
@@ -2875,7 +2930,8 @@ mod tests {
     /// (kuriya 1325) `groove tune` sends its whole golden set in one call, on the query side: more
     /// queries than the endpoint takes at once are embedded all the same, each with its own vector.
     ///
-    /// Red if only the document side cuts a refused request.
+    /// Red if only the document side cuts a refused request, or if its parts go to the document
+    /// model.
     #[test]
     fn tune_embeds_more_golden_queries_than_the_endpoint_takes_at_once() {
         let mock = SizedMock::with_limit(32);
@@ -2899,6 +2955,7 @@ mod tests {
             .expect("40 queries against a limit of 32");
         assert_eq!(vectors, numbered_vectors(&texts));
         assert_eq!(mock.take_sizes(), [40, 1, 19, 20]);
+        assert_eq!(mock.models(), ["query-model"; 4]);
     }
 
     /// (kuriya 1325) A request of several inputs that ran out of time names how many it held and
@@ -2940,6 +2997,43 @@ mod tests {
             &["a", "b", "c"],
         );
         assert!(!format!("{busy:#}").contains("timeout_seconds"), "{busy:#}");
+    }
+
+    /// (kuriya 1325) The operating system gives up on a connection nobody answers with an error
+    /// of its own (Windows after about 21 s, error 10060), which `reqwest` counts as a timeout
+    /// too. No request was sent, so the inputs and `timeout_seconds` are not named: more time
+    /// would not help.
+    ///
+    /// Red if such an error is taken for a request that ran out of time.
+    #[test]
+    fn a_connection_the_os_gave_up_on_does_not_name_the_timeout_setting() {
+        /// Fails as the connection does, and in the same place, without a network.
+        struct TimesOut;
+        impl reqwest::dns::Resolve for TimesOut {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let error = std::io::Error::from(std::io::ErrorKind::TimedOut);
+                Box::pin(std::future::ready(Err(error.into())))
+            }
+        }
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(TimesOut))
+            .build()
+            .expect("build client");
+        let endpoint = "http://embed.invalid/v1/embeddings";
+        let error = client.get(endpoint).send().expect_err("no address");
+        assert!(error.is_timeout() && error.is_connect(), "{error:?}");
+
+        let config = openai_config(endpoint.to_string(), 2, Duration::from_secs(10));
+        let mut provider = OpenAiCompatibleProvider::new(config).expect("build provider");
+        provider.client = Some(client);
+        let error = provider
+            .embed_documents(&["a", "b", "c"])
+            .expect_err("no connection");
+        let message = format!("{error:#}");
+        assert!(message.contains("embedding request failed: "), "{message}");
+        assert!(!message.contains("timeout_seconds"), "{message}");
+        assert!(!message.contains("3 inputs"), "{message}");
     }
 
     #[test]

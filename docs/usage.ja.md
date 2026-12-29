@@ -130,8 +130,8 @@ HTTP 429・5xx は再試行し (`max_retries`)、401・403 とその他の 4xx �
 
 入力は先に `max_input_chars` 文字で切られる。日本語は 1 文字が 1 token を超えることがあるので、
 上限 8192 token のサーバでも 8000 文字を断る場合がある。warning が多くのファイルを挙げるなら
-`max_input_chars` を下げる。断られたファイルは毎回の run で送り直す。endpoint が受け付ける入力も
-送り直すので、課金のある endpoint ではその分が毎回課金される。`groove-schema.toml` の宣言キーが
+`max_input_chars` を下げる。断られたファイルは毎回の run で送り直す。断られる入力より前の入力は
+そのたびに受け付けられ、課金のある endpoint ではその分が毎回課金される。`groove-schema.toml` の宣言キーが
 変わった後は、断られた Markdown ファイルは「読めていない」ものとして数えられるので、endpoint が
 断り続ける間は新しい宣言フィールドの集合が記録されず、そのファイルを直すか、`max_input_chars` を
 下げるか、`groove index --force` を打つまで、検索は `fields` / `fields_not` の filter を断る。詳細は
