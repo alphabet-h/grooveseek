@@ -640,6 +640,7 @@ fn merge_short(raw_chunks: Vec<RawChunk>) -> Vec<RawChunk> {
     // 最初に出現した heading のものを維持 (legacy 挙動 + E-9 の ancestry 引継ぎ)。
     let mut merged: Vec<RawChunk> = Vec::new();
     for (heading, ancestry, content) in raw_chunks {
+        // A change to this 50 moves the cuts: give [`crate::indexer::MD_CHUNK_POLICY`] a new value.
         if content.len() < 50 && !merged.is_empty() {
             let prev = merged.last_mut().unwrap();
             if !prev.2.is_empty() {

@@ -4970,6 +4970,41 @@ mod tests {
         assert_eq!(expanded.content, "short lead\n\nshort tail.");
     }
 
+    /// A document can pass the sizing and still be turned away once its rows are read: as many
+    /// rows as the fetch may take can be the start of a longer document. The hit then comes with
+    /// its neighbours, as over the token cap.
+    ///
+    /// 3 bytes count for 0 tokens, so the size never decides here. With a token cap of 0 the
+    /// fetch takes 0 * 2 + 64 rows.
+    #[test]
+    fn a_document_of_as_many_rows_as_the_fetch_takes_falls_back_to_its_neighbours() {
+        let (expanded, rows_read) = expand_first_chunk(&["abc"; 64], 0);
+        assert_eq!(rows_read, 2, "the document, then the neighbours");
+        assert!(
+            matches!(
+                expanded.expanded_from,
+                Some(ExpandedRange::Adjacent {
+                    from_index: 0,
+                    to_index: 1
+                })
+            ),
+            "got {:?}",
+            expanded.expanded_from
+        );
+        assert_eq!(expanded.content, "abc\n\nabc");
+
+        let (expanded, rows_read) = expand_first_chunk(&["abc"; 63], 0);
+        assert_eq!(rows_read, 1, "one row fewer is the whole document");
+        assert!(
+            matches!(
+                expanded.expanded_from,
+                Some(ExpandedRange::WholeDocument { total_chunks: 63 })
+            ),
+            "got {:?}",
+            expanded.expanded_from
+        );
+    }
+
     /// Prints how long it takes to size a document of 50 MiB and to read all of it, each on a
     /// connection of its own so that neither finds the pages the other left. Only the sizes are
     /// asserted.
@@ -5003,7 +5038,7 @@ mod tests {
 
         let db = Database::open(db_path).unwrap();
         let t = std::time::Instant::now();
-        let sized = db.estimated_tokens_of_document(doc_id).unwrap();
+        let sized = db.estimated_tokens_of_document(doc_id, 4_064).unwrap();
         let sizing = t.elapsed();
         drop(db);
 

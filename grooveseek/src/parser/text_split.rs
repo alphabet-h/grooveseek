@@ -381,6 +381,21 @@ mod tests {
         }
     }
 
+    /// What a cut at a fixed width costs: a word it falls in is whole in no piece, so full-text
+    /// search, which looks within one piece, misses that one occurrence. This records the price
+    /// and does not ask for it: a better cut makes this fail on purpose. Then `docs/behavior.md`,
+    /// which tells the reader about such words, changes with it, and a new ADR takes over from
+    /// ADR-0033, which records the cost.
+    #[test]
+    fn a_word_that_a_fixed_width_cut_falls_in_is_whole_in_no_piece() {
+        // 1495 + 9 + 1000 characters: the first window ends after "embed".
+        let text = format!("{}embedding{}", "x".repeat(1495), "y".repeat(1000));
+        assert_eq!(sizes(&text, 1500), [1500, 1004]);
+        for range in split_text(&text, 1500) {
+            assert!(!text[range.clone()].contains("embedding"), "{range:?}");
+        }
+    }
+
     #[test]
     fn no_piece_starts_or_ends_with_whitespace() {
         let mut text = String::new();

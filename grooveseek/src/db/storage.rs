@@ -870,9 +870,12 @@ impl Database {
         Ok(out)
     }
 
-    /// How many tokens the chunks of one document add up to, without reading their text; 0 when
-    /// it has none. Lets the parent retriever turn a large document away before
-    /// [`Self::fetch_chunks_by_index_range`] brings every row of it into memory.
+    /// How many tokens the first `row_cap` chunks of one document add up to, without reading
+    /// their text; 0 when there are none. Lets the parent retriever turn a large document away
+    /// before [`Self::fetch_chunks_by_index_range`] brings its rows into memory.
+    ///
+    /// `row_cap` is the `max_rows` of that fetch. A document of more rows is not measured to its
+    /// end: the caller turns it away by the number of rows, whatever they add up to.
     ///
     /// Equal to the total [`crate::parent::expand_parent`] takes over the same rows once it has
     /// read them. That goes by `token_count`, or by `content.len() / 4` where there is none, and
@@ -882,11 +885,16 @@ impl Database {
     /// `token_count` is not summed itself because the column sits after `content`: to reach it
     /// SQLite walks the overflow pages of the text, which is the whole document again.
     /// `octet_length` is answered from the record header.
-    pub(crate) fn estimated_tokens_of_document(&self, doc_id: i64) -> Result<u64> {
+    pub(crate) fn estimated_tokens_of_document(&self, doc_id: i64, row_cap: u32) -> Result<u64> {
         // NULL, not 0, is what SUM gives over no rows.
         let total: Option<i64> = self.conn.query_row(
-            "SELECT SUM(octet_length(content) / 4) FROM chunks WHERE document_id = ?1",
-            params![doc_id],
+            "SELECT SUM(n) FROM (
+                 SELECT octet_length(content) / 4 AS n FROM chunks
+                 WHERE document_id = ?1
+                 ORDER BY chunk_index
+                 LIMIT ?2
+             )",
+            params![doc_id, row_cap],
             |row| row.get(0),
         )?;
         Ok(u64::try_from(total.unwrap_or(0))?)

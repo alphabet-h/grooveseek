@@ -9,7 +9,7 @@
 //! Invariants:
 //! - `SearchHit.score` is NOT modified (relevance reflects original chunk)
 //! - `quality_filter` is NOT applied (low-score neighbors are kept as context)
-//! - NULL `chunks.level` (legacy DBs) → adjacent merge fallback (Task 3.4)
+//! - `chunks.level` is not read, so a NULL one (legacy DBs) changes nothing (Task 3.4)
 
 use crate::db::{ChunkRow, Database, ExpandedRange, SearchHit};
 
@@ -249,29 +249,29 @@ fn expand_whole_document(
     db: &Database,
     params: ParentRetrieverParams,
 ) -> anyhow::Result<SearchHit> {
-    // 行を読む前に、文書の大きさを SQL の集計 1 回で量る。大きな text は多くの片に
-    // 分かれるので、短い片が 1 つ hit しただけで文書の全行を読むのを防ぐ。
-    // ここは読む量を減らすための前置きで、merge してよいかの判定は fetch した行に対して
-    // `merged_whole_document` がもう一度行う (間に watcher が書き直し得る)。
-    if db.estimated_tokens_of_document(doc_id)? > params.max_expanded_tokens as u64 {
-        return expand_adjacent(hit, doc_id, chunk_idx, db, params);
-    }
-    // 同 doc 全 chunks fetch、ただし `max_rows` 上限付き。
-    // quality_filter は parent retriever expansion では適用しない (spec
-    // invariant #6): 周辺 chunk が低 quality_score でも context として含む。
-    // fetch_chunks_by_index_range は quality_score を filter 条件に持たない。
-    //
     // **2026-05-03 audit Sec H-1+H-3**: 巨大 doc (例: 100 MiB の単一 .md) を
     // 不可避に Vec<ChunkRow> に materialize すると、cap check の前に大量メモリ
     // を消費する。max_expanded_tokens から上限 row 数を派生させ、SQL LIMIT
     // で上流ガードする。1 chunk あたり最低 4 byte / 1 token と仮定すると、
     // `max_expanded_tokens × 2 + 64` rows もあれば overshoot 判定に十分。
     // この cap に hit したら whole-doc 路は破綻と判断して adjacent fallback。
-    // 縛るのは行数だけで、1 行が大きい文書は上の集計が先に落とす。
+    // 縛るのは行数だけで、1 行が大きい文書は次の集計が先に落とす。
     let row_cap = params
         .max_expanded_tokens
         .saturating_mul(2)
         .saturating_add(64);
+    // 行を読む前に、文書の大きさを SQL の集計 1 回で量る。大きな text は多くの片に
+    // 分かれるので、短い片が 1 つ hit しただけで文書の全行を読むのを防ぐ。
+    // 量るのも `row_cap` 行まで。それ以上ある文書は、合計によらず行数で adjacent に落ちる。
+    // ここは読む量を減らすための前置きで、merge してよいかの判定は fetch した行に対して
+    // `merged_whole_document` がもう一度行う (間に watcher が書き直し得る)。
+    if db.estimated_tokens_of_document(doc_id, row_cap)? > params.max_expanded_tokens as u64 {
+        return expand_adjacent(hit, doc_id, chunk_idx, db, params);
+    }
+    // 同 doc 全 chunks fetch、ただし `max_rows` 上限付き。
+    // quality_filter は parent retriever expansion では適用しない (spec
+    // invariant #6): 周辺 chunk が低 quality_score でも context として含む。
+    // fetch_chunks_by_index_range は quality_score を filter 条件に持たない。
     let chunks = db.fetch_chunks_by_index_range(doc_id, 0, i64::MAX, row_cap)?;
     if chunks.is_empty() {
         return Ok(hit);
@@ -1679,14 +1679,68 @@ mod tests {
             assert_eq!(sum_over_rows(mixed), 112, "{stored}");
             for doc_id in [mixed, other, empty] {
                 assert_eq!(
-                    db.estimated_tokens_of_document(doc_id).expect("estimate"),
+                    db.estimated_tokens_of_document(doc_id, 1_000)
+                        .expect("estimate"),
                     sum_over_rows(doc_id),
                     "document {doc_id}, token_count {stored}"
                 );
             }
         }
-        assert_eq!(db.estimated_tokens_of_document(empty).expect("empty"), 0);
-        assert_eq!(db.estimated_tokens_of_document(9_999).expect("no row"), 0);
+        assert_eq!(
+            db.estimated_tokens_of_document(empty, 1_000)
+                .expect("empty"),
+            0
+        );
+        assert_eq!(
+            db.estimated_tokens_of_document(9_999, 1_000)
+                .expect("no row"),
+            0
+        );
+    }
+
+    /// The estimate stops where the fetch does: after `row_cap` rows, taken in the order of the
+    /// pieces.
+    #[test]
+    fn the_document_estimate_covers_only_the_first_row_cap_rows() {
+        let tmp = tempdir_for_test();
+        let path = tmp.0.join("test.db");
+        let db = Database::open(path.to_str().unwrap()).expect("open");
+        db.verify_embedding_meta("bge-small-en-v1.5", 384)
+            .expect("vec_chunks");
+        let doc_id = db
+            .upsert_document("mixed.txt", None, None, None, None, &[], None, "h", 0)
+            .expect("upsert");
+        // The bodies of the test above: 1, 1, 1, 9, 0 and 100 tokens. Written last piece first,
+        // so the order of the row ids is not the order of the pieces.
+        let long = "x".repeat(401);
+        let bodies = [
+            "seven b",
+            "b seven",
+            "漢字",
+            "これは日本語の本文です。",
+            "abc",
+            &long,
+        ];
+        for (idx, body) in (0i32..6).zip(bodies).rev() {
+            db.insert_chunk(doc_id, idx, None, None, body, None, &dummy_emb_384(), 1.0)
+                .expect("insert");
+        }
+
+        for (row_cap, expected) in [(0, 0), (1, 1), (4, 12), (5, 12), (6, 112), (7, 112)] {
+            let fetched: u64 = db
+                .fetch_chunks_by_index_range(doc_id, 0, i64::MAX, row_cap)
+                .expect("fetch")
+                .iter()
+                .map(|c| u64::from(estimated_tokens(c)))
+                .sum();
+            assert_eq!(fetched, expected, "the rows of a fetch of {row_cap}");
+            assert_eq!(
+                db.estimated_tokens_of_document(doc_id, row_cap)
+                    .expect("estimate"),
+                expected,
+                "the estimate for {row_cap}"
+            );
+        }
     }
 
     /// What was fetched is checked against both caps again, because the document can be

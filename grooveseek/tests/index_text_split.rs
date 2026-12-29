@@ -1156,15 +1156,22 @@ fn a_split_txt_is_found_by_a_paragraph_deep_inside_bge_small() {
     );
 
     let meaning = "honeybee colony health";
+    let lower = text.to_lowercase();
     assert!(
-        !meaning.split(' ').any(|word| text.contains(word)),
+        !meaning.split(' ').any(|word| lower.contains(word)),
         "premise: full-text search has nothing to match"
     );
     let hits = search(meaning);
     let results = hits["results"].as_array().expect("results");
+    let rank = results.iter().position(|hit| hit["content"] == first);
+    println!("rank for its meaning, from 0: {rank:?}");
+    let starts: Vec<String> = results
+        .iter()
+        .filter_map(|hit| hit["content"].as_str())
+        .map(|content| content.chars().take(60).collect())
+        .collect();
     assert!(
-        results.iter().any(|hit| hit["content"] == first),
-        "not among the {} hits for its meaning",
-        results.len()
+        rank.is_some(),
+        "not among the hits for its meaning: {starts:#?}"
     );
 }
