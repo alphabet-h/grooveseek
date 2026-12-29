@@ -585,11 +585,12 @@ impl ProgressReporter {
         }
     }
 
-    /// (feature-62) One line saying what the run is about to do, written the way this reporter
-    /// writes its progress: through the bar under Tty, so the bar is not torn; to stderr under
-    /// Verbose and the non-TTY modes; not at all under Quiet, whose `report_*` are no-ops and
-    /// whose `--quiet` promises the start, `Found` and `Done in` lines only, nor under Callback,
-    /// which turns output into [`ProgressEvent`]s and gains no event for this.
+    /// (feature-62) One line saying what the run is about to do or, (feature-70) from inside the
+    /// document loop, how long that will take. It is written the way this reporter writes its
+    /// progress: through the bar under Tty, so the bar is not torn; to stderr under Verbose and the
+    /// non-TTY modes; not at all under Quiet, whose `report_*` are no-ops and whose `--quiet`
+    /// promises the start, `Found` and `Done in` lines only, nor under Callback, which turns output
+    /// into [`ProgressEvent`]s and gains no event for this.
     pub(crate) fn announce(&self, line: &str) {
         match &self.inner {
             ProgressInner::Verbose | ProgressInner::AutoPending | ProgressInner::NonTty { .. } => {
@@ -748,19 +749,27 @@ fn saturating_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-/// (feature-70) How many pieces a run embeds before [`PassRate`] trusts its speed: as many as one
-/// call to BGE-M3 takes ([`crate::embedder::ModelChoice::batch_size`]). On fewer, a first document
-/// of two or three pieces would decide it alone.
+/// (feature-70) How many pieces a run times before [`PassRate`] trusts its speed: as many as one
+/// call to BGE-M3 takes ([`crate::embedder::ModelChoice::batch_size`]). On fewer, one document of
+/// two or three pieces would decide it alone.
 const PASS_RATE_MIN_PIECES: usize = 8;
 
 /// (feature-70) How fast a run embeds the pieces its one-time passes over long text announced, and
 /// the one line that says how long all of them will take. The speed is measured, not assumed:
 /// between models, machines and endpoints the time of a piece differs by orders of magnitude.
+///
+/// The first slice counts as embedded, but not toward the speed. With an endpoint its time can also
+/// hold what only the first request waits for, the connection and a server that loads its model,
+/// and the estimate would count that again for every slice still to come. So a run whose first
+/// slice is its last says nothing. A wait before a retry of a later slice (`Retry-After`) is in the
+/// time of that slice, and can make the estimate too long.
 pub(super) struct PassRate {
     /// The pieces the notices of the passes announced, together.
     planned: usize,
-    /// The pieces embedded so far, and the time the embedding of them took.
+    /// The pieces embedded so far, the first slice included.
     embedded: usize,
+    /// The pieces of the slices after the first, and the time the embedding of those took.
+    timed: usize,
     took: Duration,
     said: bool,
 }
@@ -771,25 +780,28 @@ impl PassRate {
         Self {
             planned,
             embedded: 0,
+            timed: 0,
             took: Duration::ZERO,
             said: false,
         }
     }
 
-    /// Count a slice of `pieces` that took `took` to embed. Returns the line the first time
-    /// [`PASS_RATE_MIN_PIECES`] are reached with some of the announced pieces still to come, and
-    /// `None` at every other call. The time in it is that of all the announced pieces, the ones
-    /// already embedded included. ASCII only: it goes to stderr.
+    /// Count a slice of `pieces` that took `took` to embed. Returns the line the first time the
+    /// slices after the first reach [`PASS_RATE_MIN_PIECES`] with some of the announced pieces
+    /// still to come, and `None` at every other call. The time in it is that of all the announced
+    /// pieces, the ones already embedded included. ASCII only: it goes to stderr.
     pub(super) fn after_slice(&mut self, pieces: usize, took: Duration) -> Option<String> {
+        let first = self.embedded == 0;
         self.embedded += pieces;
-        self.took += took;
-        if self.said || self.embedded < PASS_RATE_MIN_PIECES || self.embedded >= self.planned {
+        if !first {
+            self.timed += pieces;
+            self.took += took;
+        }
+        if self.said || self.timed < PASS_RATE_MIN_PIECES || self.embedded >= self.planned {
             return None;
         }
         self.said = true;
-        let whole = self
-            .took
-            .mul_f64(self.planned as f64 / self.embedded as f64);
+        let whole = self.took.mul_f64(self.planned as f64 / self.timed as f64);
         Some(format!(
             "Re-embedding about {} pieces: estimated {} at the current rate",
             self.planned,
@@ -821,28 +833,42 @@ mod tests {
     #[test]
     fn the_estimate_waits_for_eight_pieces_and_is_said_once() {
         let mut rate = PassRate::new(100);
+        // The eight are counted from the second slice, however many the first one holds.
+        assert_eq!(rate.after_slice(64, Duration::from_secs(64)), None);
         assert_eq!(rate.after_slice(5, Duration::from_secs(5)), None);
         // One second a piece.
         assert_eq!(
             rate.after_slice(5, Duration::from_secs(5)).as_deref(),
             Some("Re-embedding about 100 pieces: estimated 2 min at the current rate")
         );
-        assert_eq!(rate.after_slice(50, Duration::from_secs(1)), None);
-        // Nothing left to wait for: no line.
+        assert_eq!(rate.after_slice(10, Duration::from_secs(1)), None);
+        // Nothing left to wait for, the first slice counted: no line.
+        for planned in [20, 0] {
+            let mut rate = PassRate::new(planned);
+            assert_eq!(rate.after_slice(10, Duration::from_secs(10)), None);
+            assert_eq!(rate.after_slice(10, Duration::from_secs(10)), None);
+        }
+    }
+
+    /// The first request to an endpoint also waits for the connection and for the server to load
+    /// its model. Five seconds of that, over 17 of 17,000 pieces, would say an hour and a half for
+    /// a run of six minutes.
+    #[test]
+    fn the_estimate_leaves_the_first_slice_out_of_the_speed() {
+        let mut rate = PassRate::new(17_000);
+        assert_eq!(rate.after_slice(17, Duration::from_millis(5_340)), None);
         assert_eq!(
-            PassRate::new(10).after_slice(10, Duration::from_secs(10)),
-            None
-        );
-        assert_eq!(
-            PassRate::new(0).after_slice(10, Duration::from_secs(10)),
-            None
+            rate.after_slice(17, Duration::from_millis(340)).as_deref(),
+            Some("Re-embedding about 17000 pieces: estimated 6 min at the current rate")
         );
     }
 
-    /// Eight pieces are enough, and every slice so far decides the speed, not the last one alone.
+    /// Eight pieces are enough, and every slice after the first decides the speed, not the last
+    /// one alone.
     #[test]
     fn the_estimate_averages_over_every_slice_so_far() {
         let mut rate = PassRate::new(80);
+        assert_eq!(rate.after_slice(4, Duration::from_secs(100)), None);
         assert_eq!(rate.after_slice(4, Duration::from_secs(1)), None);
         assert_eq!(
             rate.after_slice(4, Duration::from_secs(3)).as_deref(),

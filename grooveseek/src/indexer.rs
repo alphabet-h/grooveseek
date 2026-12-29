@@ -705,10 +705,10 @@ fn frontmatter_topic_of(registry: &Registry, rel: &str, bytes: &[u8]) -> Option<
 /// `refresh_fields` the document's declared fields are written again. Nothing else is touched, and
 /// a document neither check has anything to write for is left exactly as it was.
 ///
-/// Two reads end here: the one made for these checks alone ([`Reindex::Incremental`]) and
-/// (feature-70) the re-read of the one-time Markdown pass, when it finds the chunks the index
-/// holds ([`Reindex::ReparseMarkdown`]). The re-read of another format ([`Reindex::Reparse`]) comes
-/// here as well, but is owed neither check, so nothing is written for it.
+/// The read made for these checks alone ends here ([`Reindex::Incremental`]), and (feature-70) so
+/// does the re-read of the one-time Markdown pass, when it finds the chunks the index holds
+/// ([`Reindex::ReparseMarkdown`]). The re-read of another format ([`Reindex::Reparse`]) comes here
+/// as well, but is owed neither check, so nothing is written for it.
 fn write_owed_metadata(
     db: &Database,
     written: &DiskEntry,

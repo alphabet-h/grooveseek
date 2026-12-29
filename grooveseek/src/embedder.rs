@@ -278,8 +278,9 @@ trait EmbeddingProvider: Send {
 
     /// (feature-70) [`EmbeddingProvider::embed_documents`], calling `after_slice` as soon as a
     /// slice of `texts` has been embedded, with the number of texts in it. The default embeds the
-    /// whole call as one slice; a provider that cuts a call up overrides it. A slice that fails is
-    /// not reported.
+    /// whole call as one slice; a provider that cuts a call up overrides it. A slice the model or
+    /// the endpoint gives an error for is not reported. The call can still fail after a report: on a
+    /// later slice, or because the model returned another number of vectors than texts.
     fn embed_documents_observed(
         &mut self,
         texts: &[&str],

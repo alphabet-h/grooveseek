@@ -950,18 +950,19 @@ fn every_piece_of_a_section_is_found_by_its_heading() {
 const ESTIMATE: &str = "Re-embedding about ";
 
 /// feature-70: once a pass has embedded enough to know its speed, it says how long the pieces it
-/// announced will take: once, not under `--quiet`, and not in a run that ends before that.
+/// announced will take: once, not under `--quiet`, and not in a run that ends before that. The
+/// 150 pieces go to the endpoint in three requests.
 #[test]
 fn the_pass_estimates_its_time_once() {
-    let text = vec![para("bittern", 1498); 100].join("\n\n");
+    let text = vec![para("bittern", 1498); 150].join("\n\n");
     let files = [("long.txt", text.as_str())];
     let fx = index_of_whole_files("groove-f70-estimate", &files);
     let stderr = index_stderr(&fx);
     assert!(
-        stderr.contains("(at least about 100 pieces in 1 document(s))"),
+        stderr.contains("(at least about 150 pieces in 1 document(s))"),
         "{stderr}"
     );
-    let line = "Re-embedding about 100 pieces: estimated ";
+    let line = "Re-embedding about 150 pieces: estimated ";
     assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
     assert_eq!(stderr.matches(ESTIMATE).count(), 1, "{stderr}");
 
@@ -974,7 +975,7 @@ fn the_pass_estimates_its_time_once() {
         .expect("spawn groove index --quiet");
     let stderr = stderr_of(&out);
     assert!(out.status.success(), "{stderr}");
-    assert_eq!(column(&fx, "long.txt", "content").len(), 100);
+    assert_eq!(column(&fx, "long.txt", "content").len(), 150);
     assert!(!stderr.contains(ESTIMATE), "{stderr}");
 
     let short = long_txt();
@@ -984,24 +985,30 @@ fn the_pass_estimates_its_time_once() {
     assert!(!stderr.contains(ESTIMATE), "{stderr}");
 }
 
-/// feature-70: a run that owes both passes says one time for the pieces of both.
+/// feature-70: a run that owes both passes says one time for the pieces of both, and not after the
+/// first request, which one document makes here: its time is not only that of its pieces.
 #[test]
 fn the_estimate_covers_the_pieces_of_both_passes() {
     let md = format!("## A\n\n{}\n", huge());
     let txt = vec![para("bittern", 1498); 20].join("\n\n");
     let fx = index_of_whole_sections(
         "groove-f70-estimate-both",
-        &[("a.md", &md), ("b.txt", &txt)],
+        &[("a.md", &md), ("b.txt", &txt), ("c.txt", &txt)],
     );
     delete_meta(&fx, TXT_KEY);
 
     let stderr = index_stderr(&fx);
-    for announced in ["about 20 pieces in 1 ", "about 12 pieces in 1 "] {
+    for announced in ["about 40 pieces in 2 ", "about 12 pieces in 1 "] {
         assert!(stderr.contains(announced), "{announced}:\n{stderr}");
     }
-    let line = "Re-embedding about 32 pieces: estimated ";
+    let line = "Re-embedding about 52 pieces: estimated ";
     assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
     assert_eq!(stderr.matches(ESTIMATE).count(), 1, "{stderr}");
+    let first = stderr.find("  indexed: a.md (12 chunks)");
+    assert!(
+        first.is_some() && first < stderr.find(line),
+        "said after the first request:\n{stderr}"
+    );
 }
 
 /// feature-70: a document the pass embeds for another reason than the cut is not in the announced
@@ -1018,6 +1025,7 @@ fn documents_changed_for_another_reason_do_not_hide_the_estimate() {
         ("a-old.md", md.as_str()),
         ("b.txt", txt.as_str()),
         ("c.txt", txt.as_str()),
+        ("d.txt", txt.as_str()),
     ];
     let fx = fixture("groove-f70-estimate-other", &files, TXT);
     index_stderr(&fx);
@@ -1027,14 +1035,14 @@ fn documents_changed_for_another_reason_do_not_hide_the_estimate() {
         .map(|body| (Some("A"), Some(2), body.as_str()))
         .collect();
     write_old_rows(&fx, "a-old.md", md.as_bytes(), &rows);
-    for rel in ["b.txt", "c.txt"] {
+    for rel in ["b.txt", "c.txt", "d.txt"] {
         write_old_rows(&fx, rel, txt.as_bytes(), &[(None, None, &txt)]);
     }
     delete_meta(&fx, TXT_KEY);
     delete_meta(&fx, MD_KEY);
 
     let stderr = index_stderr(&fx);
-    let line = "Re-embedding about 40 pieces: estimated ";
+    let line = "Re-embedding about 60 pieces: estimated ";
     assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
     let first = stderr.find("  indexed: a-old.md (60 chunks)");
     assert!(
