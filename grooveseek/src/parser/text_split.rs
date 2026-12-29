@@ -331,6 +331,20 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_that_fits_keeps_its_lines_together() {
+        // The first line of the second paragraph would fit beside the first paragraph: packed
+        // line by line, or with the line of one ideographic space taken for text, this is
+        // [1303, 400].
+        let text = format!(
+            "{}\n\u{3000}\n{}\n{}",
+            "a".repeat(900),
+            "b".repeat(400),
+            "c".repeat(400)
+        );
+        assert_eq!(sizes(&text, 1500), [900, 801]);
+    }
+
+    #[test]
     fn a_long_paragraph_is_cut_at_lines_and_a_long_line_at_a_fixed_width() {
         let line = "b".repeat(1000);
         assert_eq!(
@@ -505,8 +519,47 @@ mod tests {
         proptest::collection::vec(part, parts).prop_map(|parts| parts.concat())
     }
 
+    /// Paragraphs of one to four short lines, some indented, with every kind of blank line
+    /// between them. The parts of [`text_of`] seldom come out as a paragraph of several lines
+    /// that fits a small budget and sits across the end of a piece; these texts often hold one.
+    fn short_paragraphs() -> impl Strategy<Value = String> {
+        let line = (
+            proptest::sample::select(&["", "", "  ", "\u{3000}"][..]),
+            proptest::sample::select(&["a", "字", "👍"][..]),
+            1..=12usize,
+        )
+            .prop_map(|(indent, unit, n)| format!("{indent}{}", unit.repeat(n)));
+        let paragraph = proptest::collection::vec(line, 1..=4).prop_map(|lines| lines.join("\n"));
+        let gap = proptest::sample::select(&["\n\n", "\n\u{3000}\n", " \n\t\n\n"][..]);
+        proptest::collection::vec((paragraph, gap), 2..8)
+            .prop_map(|parts| parts.into_iter().map(|(p, gap)| p + gap).collect())
+    }
+
     fn without_blanks(text: &str) -> String {
         text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// The paragraphs of `text` without the blanks at either end, found by splitting at newlines
+    /// rather than through [`Atoms`].
+    fn paragraphs(text: &str) -> Vec<Range<usize>> {
+        let mut found: Vec<Range<usize>> = Vec::new();
+        let mut within = false;
+        let mut line_start = 0;
+        for line in text.split('\n') {
+            let start = line_start + line.len() - line.trim_start().len();
+            let end = line_start + line.trim_end().len();
+            line_start += line.len() + 1;
+            if line.trim().is_empty() {
+                within = false;
+                continue;
+            }
+            match found.last_mut() {
+                Some(paragraph) if within => paragraph.end = end,
+                _ => found.push(start..end),
+            }
+            within = true;
+        }
+        found
     }
 
     proptest! {
@@ -568,6 +621,24 @@ mod tests {
                 rest = after;
             }
             prop_assert!(rest.is_empty(), "{rest:?} is in no piece");
+        }
+
+        /// A paragraph within the budget is never cut, whatever comes before it. None of what the
+        /// property above asks for says so: packing a text line by line has all of it.
+        #[test]
+        fn prop_a_paragraph_that_fits_is_in_one_piece(
+            text in short_paragraphs(),
+            budget in 10usize..=60,
+        ) {
+            let packed = greedy(Atoms::new(&text, budget), budget);
+            for paragraph in paragraphs(&text) {
+                if text[paragraph.clone()].chars().count() <= budget {
+                    prop_assert!(
+                        packed.iter().any(|p| p.start <= paragraph.start && paragraph.end <= p.end),
+                        "{paragraph:?} is cut by {packed:?}"
+                    );
+                }
+            }
         }
 
         /// At the budgets a file is really cut with, no piece is one search leaves out -- unless
