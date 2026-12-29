@@ -146,6 +146,32 @@ fn matches_date_range(hit_date: Option<&str>, from: Option<&str>, to: Option<&st
     true
 }
 
+/// Whether a document is inside the filters that read its row as it is stored:
+/// `category`, `topic`, `path_globs` and the date bounds. [`tags_pass`] is the other
+/// half; it is separate because the tags have to be decoded first, and a document this
+/// half rejects need not be.
+///
+/// The one place these filters are decided, for both search legs. A document without the
+/// value a filter asks about (NULL) is outside that filter.
+fn document_passes(
+    filters: &SearchFilters<'_>,
+    path: &str,
+    category: Option<&str>,
+    topic: Option<&str>,
+    date: Option<&str>,
+) -> bool {
+    filters.category.is_none_or(|c| category == Some(c))
+        && filters.topic.is_none_or(|t| topic == Some(t))
+        && filters.path_globs.is_none_or(|g| g.matches(path))
+        && matches_date_range(date, filters.date_from, filters.date_to)
+}
+
+/// Whether a document's decoded tags are inside `tags_any` and `tags_all`; the other half
+/// of [`document_passes`].
+fn tags_pass(filters: &SearchFilters<'_>, tags: &[String]) -> bool {
+    matches_tags_any(tags, filters.tags_any) && matches_tags_all(tags, filters.tags_all)
+}
+
 /// [`Database::fetch_vec_page`] が KNN 1 回から持ち帰るもの。
 ///
 /// 3 要素の tuple にすると呼び出し側で `.0` / `.1` の意味が読めなくなる。どれも
@@ -334,32 +360,17 @@ impl Database {
             if filters.min_quality > 0.0 && quality_score < filters.min_quality {
                 continue;
             }
-            if let Some(cat) = filters.category
-                && r_category.as_deref() != Some(cat)
-            {
+            if !document_passes(
+                filters,
+                &path,
+                r_category.as_deref(),
+                r_topic.as_deref(),
+                date.as_deref(),
+            ) {
                 continue;
             }
-            if let Some(t) = filters.topic
-                && r_topic.as_deref() != Some(t)
-            {
-                continue;
-            }
-            // path_globs filter (Task 3 追加)
-            if let Some(cpg) = filters.path_globs
-                && !cpg.matches(&path)
-            {
-                continue;
-            }
-            // tags_any / tags_all filter (Task 3 追加)
             let hit_tags = self.parse_tags_json_recording(tags_json);
-            if !matches_tags_any(&hit_tags, filters.tags_any) {
-                continue;
-            }
-            if !matches_tags_all(&hit_tags, filters.tags_all) {
-                continue;
-            }
-            // date_from / date_to filter (Task 3 追加)
-            if !matches_date_range(date.as_deref(), filters.date_from, filters.date_to) {
+            if !tags_pass(filters, &hit_tags) {
                 continue;
             }
             // (feature-66) Checked against the content before it leaves the database.
@@ -878,32 +889,17 @@ impl Database {
             if filters.min_quality > 0.0 && quality_score < filters.min_quality {
                 continue;
             }
-            if let Some(cat) = filters.category
-                && r_category.as_deref() != Some(cat)
-            {
+            if !document_passes(
+                filters,
+                &path,
+                r_category.as_deref(),
+                r_topic.as_deref(),
+                date.as_deref(),
+            ) {
                 continue;
             }
-            if let Some(t) = filters.topic
-                && r_topic.as_deref() != Some(t)
-            {
-                continue;
-            }
-            // path_globs filter (Task 3 追加)
-            if let Some(cpg) = filters.path_globs
-                && !cpg.matches(&path)
-            {
-                continue;
-            }
-            // tags_any / tags_all filter (Task 3 追加)
             let hit_tags = self.parse_tags_json_recording(tags_json);
-            if !matches_tags_any(&hit_tags, filters.tags_any) {
-                continue;
-            }
-            if !matches_tags_all(&hit_tags, filters.tags_all) {
-                continue;
-            }
-            // date_from / date_to filter (Task 3 追加)
-            if !matches_date_range(date.as_deref(), filters.date_from, filters.date_to) {
+            if !tags_pass(filters, &hit_tags) {
                 continue;
             }
             // 除外 (F-4)。結果だけを見れば行ごとの連言なので順序は無関係だが、

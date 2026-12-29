@@ -10263,4 +10263,196 @@ mod tests {
             (Some("b".to_string()), Some("x".to_string()))
         );
     }
+
+    // ---------------------------------------------------------------------
+    // The document filters: which documents a search is about (kuriya 1327).
+    // ---------------------------------------------------------------------
+
+    fn path_globs(include: &[&str], exclude: &[&str]) -> CompiledPathGlobs {
+        let set = |patterns: &[&str]| {
+            if patterns.is_empty() {
+                return None;
+            }
+            let mut builder = globset::GlobSetBuilder::new();
+            for p in patterns {
+                builder.add(globset::Glob::new(p).unwrap());
+            }
+            Some(builder.build().unwrap())
+        };
+        CompiledPathGlobs {
+            include: set(include),
+            exclude: set(exclude),
+        }
+    }
+
+    /// Adds a document that holds no chunk yet and returns its id.
+    fn add_document(
+        db: &Database,
+        path: &str,
+        category: Option<&str>,
+        topic: Option<&str>,
+        tags: &[&str],
+        date: Option<&str>,
+    ) -> i64 {
+        let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+        db.upsert_document(
+            path,
+            Some(path),
+            topic,
+            category,
+            None,
+            &tags,
+            date,
+            path,
+            0,
+        )
+        .unwrap()
+    }
+
+    /// The paths each leg on its own returns for `filters`, sorted: the vector leg, then
+    /// the full-text leg asked for `zebrafish`.
+    fn paths_of_both_legs(db: &Database, filters: &SearchFilters<'_>) -> [Vec<String>; 2] {
+        let sorted = |hits: Vec<(i64, SearchResult)>| {
+            let mut paths: Vec<String> = hits.into_iter().map(|(_, r)| r.path).collect();
+            paths.sort();
+            paths
+        };
+        [
+            sorted(
+                db.search_vec_candidates(&dummy_embedding(0.5), 50, filters)
+                    .unwrap(),
+            ),
+            sorted(
+                db.search_fts_candidates("zebrafish", 50, filters, FusionParams::default())
+                    .unwrap(),
+            ),
+        ]
+    }
+
+    /// Every document filter, alone and together, keeps the same documents in both legs,
+    /// and the documents it should.
+    #[test]
+    fn both_legs_apply_the_same_document_filter() {
+        let db = db_with_384();
+        for (path, category, topic, tags, date) in [
+            ("a/one.md", "a", "x", &["red", "big"][..], "2026-01-10"),
+            ("a/two.md", "a", "y", &["blue"][..], "2026-02-10"),
+            ("b/three.md", "b", "x", &["red"][..], "2026-03-10"),
+            ("b/four.md", "b", "y", &[][..], "2026-04-10"),
+        ] {
+            let id = add_document(&db, path, Some(category), Some(topic), tags, Some(date));
+            db.insert_chunk(
+                id,
+                0,
+                None,
+                None,
+                "zebrafish",
+                None,
+                &dummy_embedding(0.4),
+                1.0,
+            )
+            .unwrap();
+        }
+
+        let only_a = path_globs(&["a/**"], &[]);
+        let not_a = path_globs(&[], &["a/**"]);
+        let a_without_two = path_globs(&["a/**"], &["**/two.md"]);
+        let red_or_blue = ["red".to_string(), "blue".to_string()];
+        let red_and_big = ["red".to_string(), "big".to_string()];
+        let none = SearchFilters::default;
+        let table: [(&str, SearchFilters<'_>, &[&str]); 11] = [
+            (
+                "no filter",
+                none(),
+                &["a/one.md", "a/two.md", "b/four.md", "b/three.md"],
+            ),
+            (
+                "category",
+                SearchFilters {
+                    category: Some("a"),
+                    ..none()
+                },
+                &["a/one.md", "a/two.md"],
+            ),
+            (
+                "topic",
+                SearchFilters {
+                    topic: Some("x"),
+                    ..none()
+                },
+                &["a/one.md", "b/three.md"],
+            ),
+            (
+                "path include",
+                SearchFilters {
+                    path_globs: Some(&only_a),
+                    ..none()
+                },
+                &["a/one.md", "a/two.md"],
+            ),
+            (
+                "path exclude",
+                SearchFilters {
+                    path_globs: Some(&not_a),
+                    ..none()
+                },
+                &["b/four.md", "b/three.md"],
+            ),
+            (
+                "path include and exclude",
+                SearchFilters {
+                    path_globs: Some(&a_without_two),
+                    ..none()
+                },
+                &["a/one.md"],
+            ),
+            (
+                "tags_any",
+                SearchFilters {
+                    tags_any: &red_or_blue,
+                    ..none()
+                },
+                &["a/one.md", "a/two.md", "b/three.md"],
+            ),
+            (
+                "tags_all",
+                SearchFilters {
+                    tags_all: &red_and_big,
+                    ..none()
+                },
+                &["a/one.md"],
+            ),
+            (
+                "date_from, its own day included",
+                SearchFilters {
+                    date_from: Some("2026-03-10"),
+                    ..none()
+                },
+                &["b/four.md", "b/three.md"],
+            ),
+            (
+                "date_to, its own day included",
+                SearchFilters {
+                    date_to: Some("2026-02-10"),
+                    ..none()
+                },
+                &["a/one.md", "a/two.md"],
+            ),
+            (
+                "all together",
+                SearchFilters {
+                    topic: Some("x"),
+                    tags_any: &red_or_blue,
+                    date_from: Some("2026-02-01"),
+                    ..none()
+                },
+                &["b/three.md"],
+            ),
+        ];
+        for (name, filters, expected) in table {
+            let [vec_paths, fts_paths] = paths_of_both_legs(&db, &filters);
+            assert_eq!(vec_paths, expected, "vector leg: {name}");
+            assert_eq!(fts_paths, expected, "full-text leg: {name}");
+        }
+    }
 }
