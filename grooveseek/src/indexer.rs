@@ -707,7 +707,8 @@ fn frontmatter_topic_of(registry: &Registry, rel: &str, bytes: &[u8]) -> Option<
 ///
 /// Two reads end here: the one made for these checks alone ([`Reindex::Incremental`]) and
 /// (feature-70) the re-read of the one-time Markdown pass, when it finds the chunks the index
-/// holds ([`Reindex::ReparseMarkdown`]).
+/// holds ([`Reindex::ReparseMarkdown`]). The re-read of another format ([`Reindex::Reparse`]) comes
+/// here as well, but is owed neither check, so nothing is written for it.
 fn write_owed_metadata(
     db: &Database,
     written: &DiskEntry,
@@ -1492,8 +1493,10 @@ pub struct IndexResult {
     /// Per run, like [`Self::updated`]: a file that has not changed is not
     /// re-parsed and so is not re-counted once the check has run; the `force`
     /// argument of [`rebuild_index`] re-parses everything. (feature-70) The
-    /// one-time Markdown pass does parse such a file once more, and names it,
-    /// but does not count it.
+    /// one-time Markdown pass does parse such a file once more, and names it. It
+    /// adds nothing to the count for one whose chunks stay as they were. One it
+    /// cuts anew, one it finds no chunks in and one it skips are counted, as in
+    /// any other run.
     pub frontmatter_unparsed: u32,
     /// (ADR-0023) Entries the walk left out because their name is not one the
     /// index can hold ([`crate::resources::doc_is_addressable`]): a file, or a
@@ -1695,7 +1698,9 @@ pub enum SingleResult {
     /// it names each broken frontmatter on stderr again. The value is `true`, and the document
     /// counted, only when the run owes the one-time check as well: where that check is done, the
     /// document has its tag, and `[index].fail_on_frontmatter_error` must not fail a run over a
-    /// file that did not change.
+    /// document that stays as it was. One the pass cuts anew, one it finds no chunks in and one it
+    /// skips do not come back as this: they are [`SingleResult::Updated`] or
+    /// [`SingleResult::Skipped`], and count as in any other run.
     MetadataRefreshed { frontmatter_unparsed: bool },
     /// (BU-20) 開いた handle が「集めた時のファイルではない」と答えた
     /// (hardlink / symlink / 非通常ファイル / handle 側 size 超過)。

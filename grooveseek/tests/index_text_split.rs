@@ -759,6 +759,55 @@ fn the_pass_names_a_broken_frontmatter_without_counting_it() {
     assert_eq!(content_hash(&fx, "broken.md"), hash_of(&text));
 }
 
+/// feature-70: one whose section the pass does cut is counted, like any broken file a run writes,
+/// although its frontmatter was looked at before.
+#[test]
+fn the_pass_counts_a_broken_frontmatter_in_a_file_it_cuts() {
+    let text = format!("{BROKEN_FRONTMATTER}## A\n\n{}\n", huge());
+    let fx = index_of_whole_sections("groove-f70-md-counted", &[("broken.md", &text)]);
+    assert_eq!(
+        meta(&fx, FRONTMATTER_KEY).as_deref(),
+        Some("tag-unparsed"),
+        "premise: looked at before"
+    );
+
+    let stderr = index_stderr(&fx);
+    assert_eq!(column(&fx, "broken.md", "content").len(), 12);
+    assert!(stderr.contains(", 1 frontmatter unparsed), "), "{stderr}");
+}
+
+/// feature-70: a Markdown file the endpoint refuses, in the run that also owes it the look at its
+/// frontmatter, is still owed both afterwards. Its row is marked, since the Markdown key is
+/// recorded by then, and the look is not recorded as done. Once the endpoint takes the file, one
+/// run does both.
+#[test]
+fn a_refused_markdown_file_is_still_owed_its_frontmatter_check() {
+    let taken = format!("## A\n\n{}\n", huge());
+    let refused = format!(
+        "{BROKEN_FRONTMATTER}## A\n\n{}\n\n{REJECT_MARKER}\n",
+        huge()
+    );
+    let fx = index_of_whole_sections(
+        "groove-f70-md-refused-owed",
+        &[("refused.md", &refused), ("taken.md", &taken)],
+    );
+    forget_the_frontmatter_check(&fx, "refused.md");
+    fx.answer_with(rejects_marker(413));
+    let stderr = index_stderr(&fx);
+    assert_eq!(meta(&fx, FRONTMATTER_KEY), None, "{stderr}");
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+    assert_eq!(content_hash(&fx, "refused.md").as_deref(), Some(AWAITING));
+    assert_eq!(tags(&fx, "refused.md"), "[]");
+
+    fx.answer_normally();
+    index_stderr(&fx);
+    let tags = tags(&fx, "refused.md");
+    assert!(tags.contains(UNPARSED_TAG), "{tags}");
+    assert_eq!(column(&fx, "refused.md", "content").len(), 12);
+    assert_eq!(meta(&fx, FRONTMATTER_KEY).as_deref(), Some("tag-unparsed"));
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+}
+
 /// feature-70: `.MD` is read by the same parser, so the pass, and the check it does along with
 /// it, cover it too.
 #[test]
