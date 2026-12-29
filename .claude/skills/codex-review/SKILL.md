@@ -204,7 +204,7 @@ S=<scratchpad>; rm -f "$S/local-1.out" "$S/local-1.err" || exit 1
 CODEX_PLUGIN=$(ls -d ~/.claude/plugins/cache/openai-codex/codex/*/ | sort -V | tail -1)
 MODELS=$(codex debug models | jq -r '[.models[] | select(.visibility == "list")] | sort_by(.priority)[].slug' | tr -d '\r'); echo "models:" $MODELS
 MODEL=${MODELS%%$'\n'*}
-test -n "$MODEL" && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model "$MODEL" --cwd <abs repo> "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; echo exit=$?
+test -n "$MODEL" && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model "$MODEL" --cwd <abs repo> "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; rc=$?; echo "exit=$rc"; (exit $rc)
 ```
 
 - path は `ls | sort -V | tail -1` で解決する。`${CLAUDE_PLUGIN_ROOT}` は plugin 自身の command /
@@ -214,6 +214,8 @@ test -n "$MODEL" && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversaria
   review の前に止まる。直書きの名前は CLI を更新しなくても一覧から消えた (kuriya #1329)
 - `~/.codex/config.toml` の既定に任せない。desktop app と共有の file なので、app の側の新しい model 名が入っていると
   CLI では 400 になる。`~/.codex/models_cache.json` も app と CLI が上書きし合うので、一覧として読まない
+- 最後の `(exit $rc)` は、block の終了 code を review の結果に合わせるため。`echo` で終えると、失敗しても
+  background の完了通知は exit 0 になる
 - `models:` の後が空なら review は打たれず、`exit=1` で `local-1.*` も出来ない (先頭の `rm` は、この時に前の回の
   結果を今回のものと読まないため。消せなければそこで止まる)。block の stderr (`command not found` /
   `parse error`) を読み、何も無ければ `codex debug models` を単独で打つ
