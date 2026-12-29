@@ -6,8 +6,8 @@
 //! filled in with line-based chunks, so a file contributes every byte it has to the index.
 //!
 //! Why gap-filling rather than falling back to the plain-text parser when a file fails to
-//! parse cleanly: [`crate::parser::TxtParser`] turns a whole file into a single chunk, which is
-//! the shape this design exists to avoid. A file with a syntax error still has definitions
+//! parse cleanly: [`crate::parser::TxtParser`] cuts a file at its paragraphs and knows nothing
+//! of where a definition starts or ends. A file with a syntax error still has definitions
 //! around the broken region, and those stay useful.
 //!
 //! The language-specific knowledge lives entirely in the grammar and its tags query. This
@@ -55,6 +55,9 @@ pub(crate) const MAX_RAW_CODE_BYTES: u64 = 1024 * 1024;
 /// the pieces are sorted by position, that silently left the tail of a wide file out of the
 /// index while `get_document`, served from [`crate::server`], went on returning the whole
 /// file.
+///
+/// A text file keeps the same bound, by widening the pieces it is cut into
+/// ([`crate::parser::text_split`]).
 //
 // Measured 2026-09-06 against this repository's own sources: 62 `.rs` files copied into a
 // scratch knowledge base, indexed with `target/release/groove.exe index --config
@@ -63,7 +66,7 @@ pub(crate) const MAX_RAW_CODE_BYTES: u64 = 1024 * 1024;
 //     JOIN chunks c ON c.document_id = d.id GROUP BY d.id ORDER BY 2 DESC
 // The widest file was `transport/http.rs` at 297 chunks, so real code has room to grow by
 // about three-quarters before it meets this.
-const MAX_CHUNKS_PER_FILE: usize = 512;
+pub(crate) const MAX_CHUNKS_PER_FILE: usize = 512;
 
 /// Tag every document this parser produces carries.
 ///
@@ -749,8 +752,8 @@ fn settle(mut pieces: Vec<Piece>, text: &str) -> Vec<Piece> {
 ///
 /// The file still contributes every byte it has (ADR-0012); it contributes them as lines,
 /// which is the shape a region no definition covers already gets. Falling back to the
-/// plain-text parser instead would make the whole file one chunk, the shape this module
-/// exists to avoid.
+/// plain-text parser instead would cut the file at its blank lines, which say nothing about
+/// where a definition starts or ends.
 ///
 /// The pieces are **not** droppable, unlike an ordinary gap. A gap is the frame around content
 /// that was chunked as a definition; here there is no such content, so a thin last piece is
