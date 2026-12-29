@@ -14,6 +14,10 @@ Do not reach for `format-local` here: it renders in the *reader's* timezone, so 
 
 ## [Unreleased]
 
+### Internal
+
+- **Dev and test builds carry less debug info, which roughly halves `target/debug`.** `[profile.dev]` now sets `debug = "line-tables-only"` for this workspace's crates and `debug = false` for dependencies. On Windows, a clean target directory after `cargo build -p grooveseek --examples` and `cargo test -p grooveseek --lib --test http_transport --no-run` went from 7,434 MB to 3,943 MB. Backtraces still give file and line for this workspace's functions. A debugger no longer shows their variables unless you set `CARGO_PROFILE_DEV_DEBUG=full`. Release builds and the distributed binaries are unchanged (kuriya 1315).
+
 ## [1.24.4] - 2026-12-29
 
 ### Changed

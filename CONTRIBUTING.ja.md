@@ -45,6 +45,11 @@ cargo test -p grooveseek --lib <name>  # 名前指定で 1 本だけ実行 (work
 (`cargo build --examples -p grooveseek --release`)。テストはその profile の
 ディレクトリからしか fixture を読まない。CI は素の `cargo test` なので影響しない。
 
+**dev ビルドが持つのは行番号の表だけで、完全なデバッグ情報は持たない。** この
+workspace の crate の backtrace は変わらないが、デバッガで変数は見えない。見たい
+時は、そのビルドに `CARGO_PROFILE_DEV_DEBUG=full` を付ける。理由は root
+`Cargo.toml` の `[profile.dev]` の横に書いてある。
+
 CI と同じ検証をローカルで再現するには、次のすべてを通す必要がある。**`cargo clippy --all-targets` だけでは CI と一致しない** ので、ローカルで緑でも CI が落ちうる。英語版 `CONTRIBUTING.md` の block は `grooveseek/tests/docs_commands_pinned.rs` が `.github/workflows/ci.yml` の `run:` step と比較し (同じコマンド集合、各 job の中では job の順、job を跨ぐ順序は自由)、この block は `docs_commands_twins.rs` が英語版と比較する。どれか 1 つにだけコマンドを足すとスイートが落ちる:
 
 ```bash
