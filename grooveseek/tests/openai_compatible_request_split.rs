@@ -29,7 +29,7 @@ const TXT: &str = "\n[parsers]\nenabled = [\"md\", \"txt\"]\n";
 const ALL_REJECTED: &str = "the embedding endpoint rejected every input this run tried to embed";
 
 /// A paragraph long enough that no two share a piece (a piece holds at most 1,500 characters), in
-/// words of its own: `name`, `index` and how often each word comes up tell it apart, so its
+/// words of its own: the name, the number and how often each word comes up tell it apart, so its
 /// bag-of-words vector ([`embed_text`]) does too.
 fn paragraph(name: &str, index: usize) -> String {
     let [a, b, c] = ["ash", "birch", "cedar"].map(|word| format!("{name}{word}{index}"));
@@ -55,7 +55,7 @@ fn txt(name: &str, pieces: usize, bad: Option<usize>) -> String {
     paragraphs.join("\n\n") + "\n"
 }
 
-/// Refuse with `status` any request of more than `limit` inputs; answer the rest normally.
+/// Refuse any request of more than `limit` inputs with the given HTTP status; answer the rest normally.
 fn takes_at_most(
     limit: usize,
     status: u16,
