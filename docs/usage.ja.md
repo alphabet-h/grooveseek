@@ -189,7 +189,7 @@ MCP の `rebuild_index` でも同じ読み直しが走るが、告知が出ず�
 
 **OpenAI 互換 endpoint での費用。** 片はすべて endpoint に送られる。1,500 字を超える `.txt` は、これまで `max_input_chars` で切った入力 1 つだったが、片の数だけの入力になる。そのため run が送る request が増え、課金のある endpoint では課金される token も増える。1 つの request は 1 ファイルの片を 64 まで運ぶので、run の前に次の 2 つを確かめる:
 
-- **server が 1 つの request で受ける入力の数。** 64 より少ないと、片がその数を超えるファイルは丸ごと断られる。Hugging Face の Text Embeddings Inference は既定が 32 で、HTTP 422 を返す。`max_input_chars` を下げても直らない。server の上限を 64 に上げる (Text Embeddings Inference なら `--max-client-batch-size 64`)。
+- **server が 1 つの request で受ける入力の数。** 64 より少ないと、片がその数を超えるファイルは丸ごと断られる。Hugging Face の Text Embeddings Inference は既定が 32 で、HTTP 422 を返す。`max_input_chars` を下げても直らない。server の上限を 64 に上げる (Text Embeddings Inference なら `--max-client-batch-size 64`)。断られたファイルは、server が受け付けるまで、索引に前の chunk を残す。その間はファイルの改名や移動をしない: groove は削除と新しいファイルとして扱うので、前の chunk が消える。
 - **server が 64 片にかける時間。** `timeout_seconds` (既定 60) を超え得るなら、`timeout_seconds` を上げる。上げないと、再試行の後にそのファイルで run が止まり、打ち直しても同じ所で止まる。
 
 **前の版に戻して**、その版が索引に書いた時は、v1.25.0 以降に戻ったところで `groove index --force` を 1 回打つ。前の版はファイルを旧い分け方で書き、読み直しが済んだという記録は消さない。前の版の `--force` でも消えない。
