@@ -2,19 +2,22 @@
 //! that catches up an index written before the cut, under a key of its own per format
 //! (`txt_chunk_policy`, `md_chunk_policy`), beside the `.docx` and `.pptx` ones (ADR-0029).
 //!
-//! Each test drives a knowledge base against the mock endpoint of [`crate::common::embed_cli`],
-//! so nothing downloads a model. An index an older version wrote is made by indexing with this
-//! one and then writing each document back as the single chunk that version made of it. The small
-//! helpers that read the index are repeated from `tests/index_pptx_table_policy.rs`, where they
-//! are private.
+//! Each test but the `#[ignore]` one at the end drives a knowledge base against the mock endpoint
+//! of [`crate::common::embed_cli`], so nothing downloads a model. An index an older version wrote
+//! is made by indexing with this one and then writing each document back as the single chunk that
+//! version made of it. The small helpers that read the index are repeated from
+//! `tests/index_pptx_table_policy.rs`, where they are private.
 
 mod common;
 
+use common::cli::{run_status_count, search_json};
 use common::embed_cli::{
     DIM, Fixture, REJECT_MARKER, done_line, fixture, rejects_marker, stderr_of,
 };
 use common::embed_mock::{DOC_MODEL, assert_dir_empty, openai_config_toml};
 use common::in_process::{open_in_process, run_in_hermetic_child};
+use common::mcp::grooveseek_bin;
+use common::temp::TempKbLayout;
 use grooveseek::config::Config;
 use grooveseek::db::{ContextMode, Database};
 use grooveseek::indexer::progress::{
@@ -23,6 +26,7 @@ use grooveseek::indexer::progress::{
 use grooveseek::indexer::{IndexResult, load_declared_schema, rebuild_index};
 use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
+use std::process::Command;
 
 /// The `[parsers]` section [`fixture`] is given.
 const TXT: &str = "\n[parsers]\nenabled = [\"md\", \"txt\"]\n";
@@ -1036,5 +1040,123 @@ fn documents_changed_for_another_reason_do_not_hide_the_estimate() {
     assert!(
         first.is_some() && first < stderr.find(line),
         "premise: the 60 chunks were embedded before the first piece of a pass:\n{stderr}"
+    );
+}
+
+// feature-70 with a real model: the mock's vectors say nothing about what a text means.
+
+/// The one paragraph of its file that is not about a harbour, and the only one with "propolis".
+const BEES: &str = "Bees close every draught in the hive with propolis, a brown glue they make from the resin of poplar buds. By August the keeper needs a steel tool to prise the frames apart, because the lid, the bars and the walls have become one piece. She works with a smoker in one hand, lifts each comb to the light, and looks for eggs, for capped brood and for the queen among her workers. A good comb is heavy with nectar at the top and has pollen in a ring around the brood. A weak one is light, smells sour and has mites on the drones. What she scrapes off the bars goes into a jar, since a tincture of it sells for more than the wax does. Then the lid goes back on, and by the next morning the bees have sealed it again.";
+
+/// The `n`th paragraph about a harbour, worded unlike its neighbours: 1,080 characters.
+fn harbour(n: usize) -> String {
+    const WHO: [&str; 7] = [
+        "The night clerk",
+        "A crane driver",
+        "The customs officer",
+        "The insurance agent",
+        "A forklift mechanic",
+        "The shift supervisor",
+        "The freight broker",
+    ];
+    const DID: [&str; 5] = [
+        "checked",
+        "signed for",
+        "argued about",
+        "wrote off",
+        "entered in the ledger",
+    ];
+    const WHAT: [&str; 11] = [
+        "forty pallets of roof tiles",
+        "a container of bicycle parts",
+        "the overdue invoice for steel pipe",
+        "two crates of printer paper",
+        "the weight of a coal barge",
+        "a shipment of office chairs",
+        "the missing seal on a trailer",
+        "nine drums of floor paint",
+        "the fuel bill for the tugs",
+        "a late train of timber",
+        "the repair of the north crane",
+    ];
+    const WHEN: [&str; 13] = [
+        "before the tide turned",
+        "during the strike",
+        "after the audit",
+        "on the last day of the quarter",
+        "while the gate was shut",
+        "at the start of the shift",
+        "in heavy rain",
+        "with a pencil",
+        "for the third time that week",
+        "over the radio",
+        "without asking the office",
+        "as the ferry came in",
+        "under the new tariff",
+    ];
+    let sentences: Vec<String> = (20 * n..20 * (n + 1))
+        .map(|i| {
+            let (who, did) = (WHO[i % 7], DID[i % 5]);
+            format!("{who} {did} {} {}.", WHAT[i % 11], WHEN[i % 13])
+        })
+        .collect();
+    para(&sentences.join(" "), 1080)
+}
+
+/// feature-70 T2-10: a paragraph in the middle of a `.txt` of about 2 MiB is found by a word only
+/// it has, and by what it is about in words the file does not have, which only the vectors can
+/// answer. As one chunk, the file had one vector, made of its first 512 tokens.
+///
+/// A text this long is cut into pieces of up to 12,000 characters, and the model reads the first
+/// 512 tokens of each. So the paragraph has to begin a piece for its meaning to count: eleven of
+/// the others fill one, and it comes after a multiple of eleven.
+#[test]
+#[ignore = "requires embedding model download"]
+fn a_split_txt_is_found_by_a_paragraph_deep_inside_bge_small() {
+    let mut paragraphs: Vec<String> = (0..1940).map(harbour).collect();
+    paragraphs[11 * 88] = BEES.to_string();
+    let text = paragraphs.join("\n\n");
+    let layout = TempKbLayout::new("groove-f70-bge-small");
+    layout.write("harbour.txt", &text);
+    let config = layout.root().join("groove.toml");
+    std::fs::write(&config, format!("model = \"bge-small-en-v1.5\"\n{TXT}"))
+        .expect("write groove.toml");
+    let groove = || {
+        let mut cmd = Command::new(grooveseek_bin());
+        cmd.arg("--config").arg(&config);
+        cmd
+    };
+
+    let out = groove()
+        .args(["index", "--kb-path"])
+        .arg(layout.kb())
+        .output()
+        .expect("spawn groove index");
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let chunks = run_status_count(groove(), layout.kb(), "Chunks:");
+    println!("{} bytes, {chunks} chunks: {}", text.len(), done_line(&out));
+    assert!((2..=512).contains(&chunks), "{chunks} chunks");
+
+    let search = |query| search_json(groove(), layout.kb(), query, &["--limit", "5"]);
+    let hits = search("propolis");
+    let first = hits["results"][0]["content"].as_str().expect("a hit");
+    assert!(first.contains("propolis"), "{first}");
+    assert!(first.len() < text.len(), "the hit is the whole file");
+    assert!(
+        first.starts_with(BEES),
+        "premise: the paragraph begins its piece"
+    );
+
+    let meaning = "honeybee colony health";
+    assert!(
+        !meaning.split(' ').any(|word| text.contains(word)),
+        "premise: full-text search has nothing to match"
+    );
+    let hits = search(meaning);
+    let results = hits["results"].as_array().expect("results");
+    assert!(
+        results.iter().any(|hit| hit["content"] == first),
+        "not among the {} hits for its meaning",
+        results.len()
     );
 }
