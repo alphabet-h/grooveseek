@@ -56,9 +56,11 @@ root or alongside the binary). You can also hard-code it with
 > PDF, Office document and source file already in the index — and this hook
 > fires on the next edit, so it happens without anyone deciding to re-index.
 > `settings.snippet.json` is the same minimal form and needs the same change.
-> Nothing to add when the config lives beside the binary or was placed by
-> `groove service install`; those locations are trusted. Do not add `--config`
-> pointing at a file that is not there — that is an error, not a fallback.
+> Nothing to add when the config lives beside the binary: groove finds it there
+> and trusts it. One that `groove service install` placed is trusted too, but
+> `groove index` does not find it by itself, so name that file the same way. Do
+> not add `--config` pointing at a file that is not there — that is an error,
+> not a fallback.
 
 ## Tier B — path-filtered rebuild (script)
 
@@ -106,7 +108,7 @@ rebuild, but naming fewer means edits to those files never trigger one.
 "command": "KB_PATH=/abs/path/to/knowledge-base KB_EXTENSIONS='md txt' /abs/path/to/rebuild-on-edit.sh"
 ```
 
-### `GROOVE_CONFIG` — set it if `groove.toml` is beside the project
+### `GROOVE_CONFIG` — set it if `groove.toml` is not beside the binary
 
 `groove index` discovers its config like any other command, and a discovered
 config is honoured only in part: `[parsers]` is reset to Markdown alone
@@ -122,11 +124,18 @@ So name the file when it lives beside the project:
 "command": "KB_PATH=/abs/path/to/knowledge-base GROOVE_CONFIG=/abs/path/to/groove.toml /abs/path/to/rebuild-on-edit.sh"
 ```
 
-Leave it unset when `groove.toml` sits next to the `groove` binary, or was
-placed by `groove service install` — those locations are trusted and nothing is
-reset. The script checks that the file exists and skips the rebuild with a
-message if it does not, rather than letting `--config path not found` fail the
-hook on every edit.
+Set it for a `groove.toml` that `groove service install` placed, too. That file
+is trusted, but `groove index` does not find it by itself: the rebuild would run
+with the built-in defaults, and can remove the same documents. (The server of
+such a service picks up every edit itself while its watcher is on, which is the
+default. Then drop this hook; see [Notes](#notes).)
+
+Leave it unset when `groove.toml` sits next to the `groove` binary: groove finds
+it there and trusts it, so nothing is reset.
+
+The script checks that the file exists and skips the rebuild with a message if
+it does not, rather than letting `--config path not found` fail the hook on
+every edit.
 
 ## Notes
 

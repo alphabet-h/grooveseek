@@ -43,7 +43,9 @@
 # documents it did not visit, so a rebuild that only collects `.md` removes
 # every `.txt`, PDF, Office document and source file already in the index. One
 # hook firing is enough. Naming the config with `--config` makes it trusted and
-# keeps the parser set the one you configured.
+# keeps the parser set the one you configured. Set it for a config that
+# `groove service install` placed, too: `groove index` does not find that one by
+# itself, and would run with the defaults.
 
 set -euo pipefail
 
@@ -53,9 +55,10 @@ GROOVE_BIN="${GROOVE_BIN:-groove}"   # override if not on PATH
 
 # Absolute path to the groove.toml this rebuild should use, or empty to let
 # groove discover one. Leave it empty ONLY when the config lives beside the
-# binary or was placed by `groove service install` -- those locations are
-# trusted, so nothing is reset. A groove.toml sitting in the project is not:
-# see the note in the header about what that costs on a rebuild.
+# binary: groove finds it there and trusts it, so nothing is reset. A groove.toml
+# sitting in the project is found but not trusted, and one that `groove service
+# install` placed is not found at all: see the note in the header about what
+# either costs on a rebuild.
 GROOVE_CONFIG="${GROOVE_CONFIG:-}"
 
 # Extensions that count as knowledge-base content, space separated and without
