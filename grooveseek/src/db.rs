@@ -4869,6 +4869,157 @@ mod tests {
         );
     }
 
+    /// Expand chunk 0 of a document made of `bodies` the way the parent retriever does, and
+    /// count the statements that read whole rows of `chunks` on the way. The document is written
+    /// before the trace goes on, so only the expansion is counted.
+    fn expand_first_chunk(bodies: &[&str], max_expanded_tokens: u32) -> (SearchHit, usize) {
+        let mut db = db_with_384();
+        let doc_id = db
+            .upsert_document("doc.txt", None, None, None, None, &[], None, "h", 0)
+            .unwrap();
+        let ids: Vec<i64> = (0i32..)
+            .zip(bodies)
+            .map(|(i, body)| {
+                let embedding = dummy_embedding(0.5);
+                db.insert_chunk(doc_id, i, None, None, body, None, &embedding, 1.0)
+                    .unwrap()
+            })
+            .collect();
+        let hit = SearchHit {
+            start_line: None,
+            end_line: None,
+            symbol_kind: None,
+            score: 1.0,
+            path: "doc.txt".into(),
+            title: None,
+            heading: None,
+            topic: None,
+            date: None,
+            tags: vec![],
+            content: bodies[0].into(),
+            match_spans: None,
+            expanded_from: None,
+        };
+        let params = crate::parent::ParentRetrieverParams {
+            whole_doc_threshold_tokens: 100,
+            max_expanded_tokens,
+        };
+
+        TRACED_SQL.with(|v| v.borrow_mut().clear());
+        db.conn
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(record_traced_sql),
+            )
+            .unwrap();
+        let expanded = crate::parent::expand_parent(hit, ids[0], &db, params).unwrap();
+        db.conn
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
+        let rows_read = TRACED_SQL.with(|v| {
+            v.borrow()
+                .iter()
+                .filter(|sql| sql.contains("SELECT chunk_index, content, token_count"))
+                .count()
+        });
+        (expanded, rows_read)
+    }
+
+    /// A short piece of a large document falls back to its neighbours without the rows of the
+    /// whole document being read first: the one read left is the neighbours' own.
+    #[test]
+    fn a_document_over_the_expansion_cap_is_not_read_whole() {
+        // 10 bytes = 2 tokens, then 1,000 tokens each: 5,002 for the document, 1,002 for the hit
+        // and its one neighbour.
+        let large = "x".repeat(4_000);
+        let bodies = ["short lead", &large, &large, &large, &large, &large];
+        let (expanded, rows_read) = expand_first_chunk(&bodies, 2_000);
+        assert_eq!(rows_read, 1, "the neighbours are the only rows to read");
+        assert!(
+            matches!(
+                expanded.expanded_from,
+                Some(ExpandedRange::Adjacent {
+                    from_index: 0,
+                    to_index: 1
+                })
+            ),
+            "got {:?}",
+            expanded.expanded_from
+        );
+        assert_eq!(expanded.content, format!("short lead\n\n{large}"));
+    }
+
+    /// The other side of the cap, at the cap itself: sizing the document first must not turn
+    /// away one that fits exactly.
+    #[test]
+    fn a_small_document_is_still_expanded_whole() {
+        // 10 bytes = 2 tokens and 11 bytes = 2 tokens.
+        let (expanded, rows_read) = expand_first_chunk(&["short lead", "short tail."], 4);
+        assert_eq!(rows_read, 1, "the document is read once");
+        assert!(
+            matches!(
+                expanded.expanded_from,
+                Some(ExpandedRange::WholeDocument { total_chunks: 2 })
+            ),
+            "got {:?}",
+            expanded.expanded_from
+        );
+        assert_eq!(expanded.content, "short lead\n\nshort tail.");
+    }
+
+    /// Prints how long it takes to size a document of 50 MiB and to read all of it, each on a
+    /// connection of its own so that neither finds the pages the other left. Only the sizes are
+    /// asserted.
+    ///
+    /// `cargo test -p grooveseek --lib sizing_a_50_mib_document -- --ignored --nocapture`
+    #[test]
+    #[ignore = "writes a 50 MiB document; no model, prints two times"]
+    fn sizing_a_50_mib_document_is_timed_against_reading_it() {
+        // What the splitter makes of 50 MiB of text: 137 pieces of 384,000 bytes.
+        const ROWS: i32 = 137;
+        const ROW_BYTES: usize = 384_000;
+        let dir = TempDir::new("sizing");
+        let db_path = dir.path().join(".groove.db");
+        let db_path = db_path.to_str().unwrap();
+        let doc_id = {
+            let db = Database::open(db_path).unwrap();
+            db.verify_embedding_meta("bge-small-en-v1.5", 384).unwrap();
+            let doc_id = db
+                .upsert_document("big.txt", None, None, None, None, &[], None, "h", 0)
+                .unwrap();
+            let body = "x".repeat(ROW_BYTES);
+            let tx = db.begin_transaction().unwrap();
+            for i in 0..ROWS {
+                let embedding = dummy_embedding(0.5);
+                db.insert_chunk(doc_id, i, None, None, &body, None, &embedding, 1.0)
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            doc_id
+        };
+
+        let db = Database::open(db_path).unwrap();
+        let t = std::time::Instant::now();
+        let sized = db.estimated_tokens_of_document(doc_id).unwrap();
+        let sizing = t.elapsed();
+        drop(db);
+
+        let db = Database::open(db_path).unwrap();
+        let t = std::time::Instant::now();
+        let rows = db
+            .fetch_chunks_by_index_range(doc_id, 0, i64::MAX, 4_064)
+            .unwrap();
+        let reading = t.elapsed();
+
+        println!("sizing {sizing:?}, reading {reading:?}");
+        assert_eq!(rows.len(), ROWS as usize);
+        let read: u64 = rows.iter().map(|r| r.content.len() as u64 / 4).sum();
+        assert_eq!(sized, read);
+    }
+
     /// (BU-03 measurement + guard) 病的クエリの実コストを測り、上限で縛る。
     /// `cargo test --release --lib bu03 -- --ignored --nocapture`
     ///

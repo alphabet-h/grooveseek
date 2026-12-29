@@ -813,6 +813,28 @@ impl Database {
         Ok(out)
     }
 
+    /// How many tokens the chunks of one document add up to, without reading their text; 0 when
+    /// it has none. Lets the parent retriever turn a large document away before
+    /// [`Self::fetch_chunks_by_index_range`] brings every row of it into memory.
+    ///
+    /// Equal to the total [`crate::parent::expand_parent`] takes over the same rows once it has
+    /// read them. That goes by `token_count`, or by `content.len() / 4` where there is none, and
+    /// [`Self::insert_chunk_with_vector`], the only writer, stores `content.len() / 4` as the
+    /// `token_count`. So the division is made row by row, not on the sum.
+    ///
+    /// `token_count` is not summed itself because the column sits after `content`: to reach it
+    /// SQLite walks the overflow pages of the text, which is the whole document again.
+    /// `octet_length` is answered from the record header.
+    pub(crate) fn estimated_tokens_of_document(&self, doc_id: i64) -> Result<u64> {
+        // NULL, not 0, is what SUM gives over no rows.
+        let total: Option<i64> = self.conn.query_row(
+            "SELECT SUM(octet_length(content) / 4) FROM chunks WHERE document_id = ?1",
+            params![doc_id],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(total.unwrap_or(0))?)
+    }
+
     /// Replace every `document_fields` row of `path` with `rows` (feature-58).
     ///
     /// The rows are the values of the keys `groove-schema.toml` declares, one

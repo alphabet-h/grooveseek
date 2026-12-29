@@ -249,6 +249,13 @@ fn expand_whole_document(
     db: &Database,
     params: ParentRetrieverParams,
 ) -> anyhow::Result<SearchHit> {
+    // 行を読む前に、文書の大きさを SQL の集計 1 回で量る。大きな text は多くの片に
+    // 分かれるので、短い片が 1 つ hit しただけで文書の全行を読むのを防ぐ。
+    // ここは読む量を減らすための前置きで、merge してよいかの判定は fetch した行に対して
+    // `merged_whole_document` がもう一度行う (間に watcher が書き直し得る)。
+    if db.estimated_tokens_of_document(doc_id)? > params.max_expanded_tokens as u64 {
+        return expand_adjacent(hit, doc_id, chunk_idx, db, params);
+    }
     // 同 doc 全 chunks fetch、ただし `max_rows` 上限付き。
     // quality_filter は parent retriever expansion では適用しない (spec
     // invariant #6): 周辺 chunk が低 quality_score でも context として含む。
@@ -260,6 +267,7 @@ fn expand_whole_document(
     // で上流ガードする。1 chunk あたり最低 4 byte / 1 token と仮定すると、
     // `max_expanded_tokens × 2 + 64` rows もあれば overshoot 判定に十分。
     // この cap に hit したら whole-doc 路は破綻と判断して adjacent fallback。
+    // 縛るのは行数だけで、1 行が大きい文書は上の集計が先に落とす。
     let row_cap = params
         .max_expanded_tokens
         .saturating_mul(2)
@@ -268,10 +276,27 @@ fn expand_whole_document(
     if chunks.is_empty() {
         return Ok(hit);
     }
+    match merged_whole_document(&hit, &chunks, row_cap, params.max_expanded_tokens) {
+        Some(merged) => Ok(merged),
+        None => expand_adjacent(hit, doc_id, chunk_idx, db, params),
+    }
+}
+
+/// fetch した `chunks` を文書全体として連結した hit を返す。どちらかの cap を超えていれば
+/// `None` で、呼び出し側が元の `hit` を [`expand_adjacent`] に渡す。
+///
+/// 行を読む前の集計 ([`Database::estimated_tokens_of_document`]) を通った後の判定。集計と
+/// fetch の間に文書が書き直され得るので、cap を守るのはこちらの役目。
+fn merged_whole_document(
+    hit: &SearchHit,
+    chunks: &[ChunkRow],
+    row_cap: u32,
+    max_expanded_tokens: u32,
+) -> Option<SearchHit> {
     if chunks.len() as u32 >= row_cap {
         // row_cap で truncate された = doc が想定より遥かに大きい。
         // 全文 merge は無理なので adjacent merge にフォールバック。
-        return expand_adjacent(hit, doc_id, chunk_idx, db, params);
+        return None;
     }
     // max_expanded_tokens cap (Task 3.4 invariant #1):
     // 全 doc 連結が cap を超えるなら adjacent merge にフォールバックする。
@@ -282,8 +307,8 @@ fn expand_whole_document(
     // **2026-05-03 audit Code C2**: `u64` 累積で u32 wrap による cap bypass
     // を防ぐ defense-in-depth。
     let total_tokens: u64 = chunks.iter().map(|c| estimated_tokens(c) as u64).sum();
-    if total_tokens > params.max_expanded_tokens as u64 {
-        return expand_adjacent(hit, doc_id, chunk_idx, db, params);
+    if total_tokens > max_expanded_tokens as u64 {
+        return None;
     }
     let total_chunks = chunks.len();
     let merged: String = chunks
@@ -291,19 +316,18 @@ fn expand_whole_document(
         .map(|c| c.content.clone())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut hit = hit;
+    let mut hit = hit.clone();
     hit.content = merged;
     // adjacent merge と同様に defensive クリア。呼び出し側 (run_search_pipeline)
     // が拡張後 content に対して compute_match_spans を再計算する責務。
     hit.match_spans = None;
     // AV-08: adjacent merge と**同じ判断**を `chunks` に対して適用する。ここに
     // 到達した時点で `chunks` は truncate されていないその doc の全 chunk である
-    // — row_cap で切られた場合と token cap を超えた場合はどちらも上で
-    // `expand_adjacent` へ委譲して return しているので、この範囲は
-    // 「文書全体」として正当。
-    (hit.start_line, hit.end_line, hit.symbol_kind) = merged_code_meta(&chunks);
+    // — row_cap で切られた場合と token cap を超えた場合はどちらも上で `None` を
+    // 返しているので、この範囲は「文書全体」として正当。
+    (hit.start_line, hit.end_line, hit.symbol_kind) = merged_code_meta(chunks);
     hit.expanded_from = Some(ExpandedRange::WholeDocument { total_chunks });
-    Ok(hit)
+    Some(hit)
 }
 
 #[cfg(test)]
@@ -1590,6 +1614,130 @@ mod tests {
         assert_eq!(expanded.start_line, Some(3));
         assert_eq!(expanded.end_line, Some(3));
         assert_eq!(expanded.symbol_kind.as_deref(), Some("class"));
+    }
+
+    /// The size taken in SQL is the one [`estimated_tokens`] gives over the rows themselves,
+    /// whatever `token_count` holds: the search must not change by which of the two decided.
+    #[test]
+    fn the_document_estimate_equals_the_sum_over_its_rows() {
+        let tmp = tempdir_for_test();
+        let path = tmp.0.join("test.db");
+        let db = Database::open(path.to_str().unwrap()).expect("open");
+        db.verify_embedding_meta("bge-small-en-v1.5", 384)
+            .expect("vec_chunks");
+        let document = |name: &str, bodies: &[&str]| {
+            let doc_id = db
+                .upsert_document(name, None, None, None, None, &[], None, "h", 0)
+                .expect("upsert");
+            for (idx, body) in (0i32..).zip(bodies) {
+                db.insert_chunk(doc_id, idx, None, None, body, None, &dummy_emb_384(), 1.0)
+                    .expect("insert");
+            }
+            doc_id
+        };
+        let sum_over_rows = |doc_id: i64| -> u64 {
+            db.fetch_chunks_by_index_range(doc_id, 0, i64::MAX, 1_000)
+                .expect("fetch")
+                .iter()
+                .map(|c| u64::from(estimated_tokens(c)))
+                .sum()
+        };
+
+        // Bytes, and what each row counts for: 7 -> 1, 7 -> 1, 6 -> 1, 36 -> 9, 3 -> 0,
+        // 401 -> 100. Divided after adding, the 460 bytes would be 115; counted in characters,
+        // the two CJK rows would be 0 and 3.
+        let long = "x".repeat(401);
+        let bodies = [
+            "seven b",
+            "b seven",
+            "漢字",
+            "これは日本語の本文です。",
+            "abc",
+            &long,
+        ];
+        let mixed = document("mixed.txt", &bodies);
+        // Another document, so a sum over the whole table would show.
+        let other = document("other.txt", &["a neighbour in the same table"]);
+        let empty = document("empty.txt", &[]);
+
+        let conn = rusqlite::Connection::open(path.to_str().unwrap()).expect("re-open");
+        // As written; then two rows as an old database left them, NULL and 0; then all NULL.
+        for (stored, update) in [
+            ("as written", None),
+            (
+                "NULL and 0 in places",
+                Some(
+                    "UPDATE chunks SET token_count = CASE chunk_index WHEN 3 THEN NULL ELSE 0 END
+                      WHERE chunk_index IN (3, 5)",
+                ),
+            ),
+            ("all NULL", Some("UPDATE chunks SET token_count = NULL")),
+        ] {
+            if let Some(sql) = update {
+                assert!(conn.execute(sql, []).expect("update") > 0, "{stored}");
+            }
+            assert_eq!(sum_over_rows(mixed), 112, "{stored}");
+            for doc_id in [mixed, other, empty] {
+                assert_eq!(
+                    db.estimated_tokens_of_document(doc_id).expect("estimate"),
+                    sum_over_rows(doc_id),
+                    "document {doc_id}, token_count {stored}"
+                );
+            }
+        }
+        assert_eq!(db.estimated_tokens_of_document(empty).expect("empty"), 0);
+        assert_eq!(db.estimated_tokens_of_document(9_999).expect("no row"), 0);
+    }
+
+    /// What was fetched is checked against both caps again, because the document can be
+    /// rewritten between the sizing and the read. Called directly: no unchanged document gets
+    /// this far over the token cap.
+    #[test]
+    fn rows_over_either_cap_are_not_merged() {
+        // `None` for `token_count` is a row of an old database, sized from its text.
+        let rows = |tokens: &[usize], stored: bool| -> Vec<ChunkRow> {
+            (0i64..)
+                .zip(tokens)
+                .map(|(chunk_index, &n)| ChunkRow {
+                    chunk_index,
+                    content: "abcd".repeat(n),
+                    token_count: stored.then_some(n as i64),
+                    level: None,
+                    start_line: None,
+                    end_line: None,
+                    symbol_kind: None,
+                })
+                .collect()
+        };
+        let hit = make_hit("/doc.txt", "abcd");
+        for stored in [true, false] {
+            // At `row_cap` rows the LIMIT may have cut the document, so it is not whole.
+            assert!(
+                merged_whole_document(&hit, &rows(&[1; 5], stored), 5, 1_000).is_none(),
+                "row_cap rows, token_count stored: {stored}"
+            );
+            let under = merged_whole_document(&hit, &rows(&[1; 4], stored), 5, 1_000)
+                .expect("one row fewer is the whole document");
+            assert!(matches!(
+                under.expanded_from,
+                Some(ExpandedRange::WholeDocument { total_chunks: 4 })
+            ));
+
+            assert!(
+                merged_whole_document(&hit, &rows(&[1, 6, 4], stored), 64, 10).is_none(),
+                "one token over, token_count stored: {stored}"
+            );
+            let full = merged_whole_document(&hit, &rows(&[1, 5, 4], stored), 64, 10)
+                .expect("exactly the cap still fits");
+            assert!(matches!(
+                full.expanded_from,
+                Some(ExpandedRange::WholeDocument { total_chunks: 3 })
+            ));
+            assert_eq!(
+                full.content,
+                format!("abcd\n\n{}\n\n{}", "abcd".repeat(5), "abcd".repeat(4))
+            );
+        }
     }
 
     proptest::proptest! {
