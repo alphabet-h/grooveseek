@@ -9578,6 +9578,29 @@ mod tests {
         );
     }
 
+    /// feature-70: the two chunk policies round-trip on their own, and writing them leaves an
+    /// earlier key alone.
+    #[test]
+    fn text_chunk_policies_round_trip_beside_the_other_policies() {
+        let db = db_with_384();
+        assert_eq!(db.read_txt_chunk_policy().unwrap(), None);
+        assert_eq!(db.read_md_chunk_policy().unwrap(), None);
+        db.write_pptx_table_rows_policy("row-spans").unwrap();
+        db.write_txt_chunk_policy("first").unwrap();
+        assert_eq!(db.read_md_chunk_policy().unwrap(), None, "a key per format");
+        db.write_md_chunk_policy("sections").unwrap();
+        db.write_txt_chunk_policy("next").unwrap();
+        assert_eq!(db.read_txt_chunk_policy().unwrap().as_deref(), Some("next"));
+        assert_eq!(
+            db.read_md_chunk_policy().unwrap().as_deref(),
+            Some("sections")
+        );
+        assert_eq!(
+            db.read_pptx_table_rows_policy().unwrap().as_deref(),
+            Some("row-spans")
+        );
+    }
+
     /// feature-69: an f32 vector as the little-endian bytes vec0 stores it as.
     fn le(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()

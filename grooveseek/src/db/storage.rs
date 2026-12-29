@@ -39,6 +39,18 @@ pub struct StoredChunkVector {
     pub embedding: Vec<u8>,
 }
 
+/// (feature-70) How large one stored chunk is, as [`Database::chunk_sizes_for_path`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredChunkSize {
+    /// The length of its heading in characters, `None` without one.
+    pub(crate) heading_chars: Option<usize>,
+    /// The length of its text in characters, 0 when the caller did not ask for one this small.
+    pub(crate) chars: usize,
+    /// Whether a chunk without a heading holds the line of one: the trace the Markdown parser
+    /// leaves of a short section it merged into the text before the first heading.
+    pub(crate) heading_line: bool,
+}
+
 /// (feature-69) The vector a chunk is written with.
 ///
 /// `Stored` holds bytes read back from `vec_chunks` and is written as that BLOB, not turned
@@ -367,6 +379,49 @@ impl Database {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// (feature-70) The size of each chunk of `path`, in chunk_index order, without its text
+    /// leaving SQLite. Empty when the index holds no such document.
+    ///
+    /// A chunk of at most `floor` bytes, and so of at most `floor` characters, comes back as 0
+    /// characters: its text is not counted. SQLite's `length` stops at a NUL, so a text that
+    /// holds one comes back shorter than it is.
+    ///
+    /// [`StoredChunkSize::heading_line`] looks for the `## ` line the Markdown parser writes when
+    /// it merges a short section into the chunk before it. That line always follows a blank one,
+    /// so it is never the first of the chunk.
+    pub(crate) fn chunk_sizes_for_path(
+        &self,
+        path: &str,
+        floor: usize,
+    ) -> Result<Vec<StoredChunkSize>> {
+        let sql = "
+            SELECT length(c.heading),
+                   CASE WHEN octet_length(c.content) > ?2 THEN length(c.content) ELSE 0 END,
+                   CASE WHEN c.heading IS NULL
+                        THEN instr(c.content, char(10) || '## ') > 0 ELSE 0 END
+              FROM chunks c JOIN documents d ON d.id = c.document_id
+             WHERE d.path = ?1 ORDER BY c.chunk_index
+        ";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![path, i64::try_from(floor)?], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (heading_chars, chars, heading_line) = r?;
+            out.push(StoredChunkSize {
+                heading_chars: heading_chars.map(usize::try_from).transpose()?,
+                chars: usize::try_from(chars)?,
+                heading_line,
+            });
         }
         Ok(out)
     }

@@ -57,7 +57,10 @@ pub(crate) const MAX_RAW_CODE_BYTES: u64 = 1024 * 1024;
 /// file.
 ///
 /// A text file keeps the same bound, by widening the pieces it is cut into
-/// ([`crate::parser::text_split`]).
+/// ([`crate::parser::text_split`]). So the size of the pieces of a large `.txt` or Markdown file
+/// follows from this number too: a change to it needs a new value of
+/// [`crate::indexer::TXT_CHUNK_POLICY`] and of the Markdown chunk policy as well, or an index
+/// keeps the old cuts of every file that did not change.
 //
 // Measured 2026-09-06 against this repository's own sources: 62 `.rs` files copied into a
 // scratch knowledge base, indexed with `target/release/groove.exe index --config

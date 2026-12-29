@@ -36,12 +36,14 @@ pub(crate) use single_file::{
 };
 
 use rename::{detect_renames, read_crossed_rename_again_explained};
+#[cfg(test)]
+use reuse::rereads_unchanged_docx;
 use reuse::{
-    OncePass, Reindex, VectorSource, counted, decide_table_rows, docx_reread_notice,
+    OncePass, Reindex, Reread, VectorSource, counted, decide_table_rows, docx_reread_notice,
     docx_rows_reread_notice, docx_table_reread_notice, embed_input_for, embed_input_from,
-    explain_reparsed_table_rows, indexed_hash_for, plan_vector_reuse, pptx_reread_notice,
-    pptx_rows_reread_notice, rereads_unchanged_as, rereads_unchanged_docx, stale_row,
-    stored_chunks_match, write_matching_chunks_meta, write_reparsed_table_rows,
+    estimated_pieces_of, explain_reparsed_table_rows, indexed_hash_for, plan_vector_reuse,
+    pptx_reread_notice, pptx_rows_reread_notice, reread_totals, rereads_unchanged_as, stale_row,
+    stored_chunks_match, txt_reread_notice, write_matching_chunks_meta, write_reparsed_table_rows,
 };
 use single_file::{
     SinglePathLook, deindex_outside_kb, index_single_disk_entry, look_at_single_path,
@@ -1342,9 +1344,10 @@ pub(crate) const PRUNE_BATCH: usize = 64;
 /// nothing, and the batches before it stay committed. The `kept_changed` those earlier batches
 /// counted is dropped with the `Err`, so no note is printed for it; the next run judges those
 /// rows again. The returned `kept` paths are rows this run did not read; at the end of the run
-/// the caller marks those a stale one-time pass covers, and under `force` every one, with
-/// [`HASH_AWAITING_REPARSE`] (ADR-0031). With `mark_kept` (a forced run) each batch also marks
-/// its kept rows in its own transaction, so a later batch's `Err` cannot leave them unmarked.
+/// the caller marks those a stale `.docx` or `.pptx` pass covers, and under `force` every one,
+/// with [`HASH_AWAITING_REPARSE`] (ADR-0031), and leaves the others as they are. With
+/// `mark_kept` (a forced run) each batch also marks its kept rows in its own transaction, so a
+/// later batch's `Err` cannot leave them unmarked.
 fn prune_candidates(
     db: &Database,
     snapshot: &PathIdHash,
@@ -1837,7 +1840,13 @@ pub fn rebuild_index(
         db.read_pptx_table_rows_policy()?.as_deref() == Some(PPTX_TABLE_ROWS_POLICY);
     let refresh_pptx = !force && !(pptx_current && rows_pptx_current);
     let rows_pptx_alone_stale = pptx_current && !rows_pptx_current;
-    let passes = [
+    // (feature-70) And `.txt`, whose rows were written while a file was one chunk
+    // ([`TXT_CHUNK_POLICY`]).
+    let refresh_txt = !force && db.read_txt_chunk_policy()?.as_deref() != Some(TXT_CHUNK_POLICY);
+    // Two groups of passes, which differ only in what they do about a row the prune keeps for
+    // another writer (ADR-0031): the first mark it and record their keys, the others leave it as
+    // it is and hold their key back. Every other question is asked of `passes`, both together.
+    let marking = [
         OncePass {
             extension: "docx",
             stale: refresh_docx,
@@ -1847,6 +1856,11 @@ pub fn rebuild_index(
             stale: refresh_pptx,
         },
     ];
+    let holding = [OncePass {
+        extension: "txt",
+        stale: refresh_txt,
+    }];
+    let passes: Vec<OncePass> = marking.iter().chain(&holding).copied().collect();
     let any_stale = passes.iter().any(|p| p.stale);
 
     // (feature-58) The keys the schema declares are what `document_fields` holds.
@@ -2150,26 +2164,31 @@ pub fn rebuild_index(
     // (feature-62) Which unchanged `.docx` documents the one-time pass re-reads: decided once,
     // after the renames above, since a renamed row is under its new path now.
     // (feature-65) And which unchanged `.pptx` ones, counted apart for their own notice.
-    let mut rereads: HashSet<String> = HashSet::new();
-    let (mut docx_rereads, mut pptx_rereads) = (0_usize, 0_usize);
+    // (feature-70) Kept by path, each with the pass that asked for it. One parser reads an entry,
+    // so at most one pass answers for it.
+    let mut rereads: std::collections::HashMap<String, Reread> = std::collections::HashMap::new();
     for entry in &disk_entries {
-        if rereads_unchanged_docx(refresh_docx, db, registry, entry, &renamed_new_paths)? {
-            rereads.insert(entry.rel.clone());
-            docx_rereads += 1;
-        } else if rereads_unchanged_as(
-            "pptx",
-            refresh_pptx,
-            db,
-            registry,
-            entry,
-            &renamed_new_paths,
-        )? {
-            rereads.insert(entry.rel.clone());
-            pptx_rereads += 1;
+        for pass in &passes {
+            if rereads_unchanged_as(
+                pass.extension,
+                pass.stale,
+                db,
+                registry,
+                entry,
+                &renamed_new_paths,
+            )? {
+                let reread = Reread {
+                    extension: pass.extension,
+                    pieces: estimated_pieces_of(db, &entry.rel, pass.extension)?,
+                };
+                rereads.insert(entry.rel.clone(), reread);
+                break;
+            }
         }
     }
     // Announced before the loop, so a run that takes long re-embedding says why even if it is
-    // stopped: the `.docx` line first, then the `.pptx` one.
+    // stopped: the `.docx` line first, then the `.pptx` one, then the `.txt` one.
+    let (docx_rereads, _) = reread_totals(&rereads, "docx");
     if docx_rereads > 0 {
         let notice = if rows_docx_alone_stale {
             docx_rows_reread_notice(docx_rereads)
@@ -2180,6 +2199,7 @@ pub fn rebuild_index(
         };
         progress.announce(&notice);
     }
+    let (pptx_rereads, _) = reread_totals(&rereads, "pptx");
     if pptx_rereads > 0 {
         let notice = if rows_pptx_alone_stale {
             pptx_rows_reread_notice(pptx_rereads)
@@ -2187,6 +2207,10 @@ pub fn rebuild_index(
             pptx_reread_notice(pptx_rereads)
         };
         progress.announce(&notice);
+    }
+    let (txt_rereads, txt_estimate) = reread_totals(&rereads, "txt");
+    if txt_rereads > 0 {
+        progress.announce(&txt_reread_notice(txt_rereads, txt_estimate));
     }
 
     // (AW-04) Files the endpoint accepted at least one batch of this run, measured on the
@@ -2259,7 +2283,7 @@ pub fn rebuild_index(
             Reindex::Force
         } else if renamed_new_paths.contains(&entry.rel) {
             Reindex::Renamed
-        } else if rereads.contains(&entry.rel) {
+        } else if rereads.contains_key(&entry.rel) {
             Reindex::Reparse
         } else {
             Reindex::Incremental {
@@ -2592,7 +2616,8 @@ pub fn rebuild_index(
     // (ADR-0031) The rows the prune kept for another writer were not read by this run, so
     // nothing below that records a run-wide "settled" may count them: the ones a key written at
     // the end would claim are marked for a re-parse there, and the frontmatter policy and
-    // declared-field set wait for a run that keeps none.
+    // declared-field set wait for a run that keeps none. (feature-70) The `.txt` key waits for one
+    // that keeps no `.txt` row.
     let kept = pruned.kept;
     // Not through `progress`: a quiet or callback reporter would drop the count.
     if let Some(note) = kept_changed_note(tally.kept_changed) {
@@ -2663,7 +2688,10 @@ pub fn rebuild_index(
     // when a stale pass covers it, and under `--force`, whose keys claim every row, whatever its
     // format (a forced run already marked it in the prune batch that kept it; this writes it
     // again). The mark costs it no more than one more read, and a kept row deleted since is
-    // skipped by the write.
+    // skipped by the write. (feature-70) A kept row of the `.txt` pass is not marked: its hash is
+    // the other writer's and stays that. What keeps an old-rule row from passing for a settled
+    // one is then the key itself, which a run that kept such a row does not record, so the next
+    // run makes the pass again; the documents this one settled match and are not written twice.
     if force || any_stale {
         if any_stale {
             for rel in &skipped_paths {
@@ -2673,10 +2701,23 @@ pub fn rebuild_index(
             }
         }
         for rel in &kept {
-            if force || stale_row(&passes, db, registry, rel)? {
+            if force || stale_row(&marking, db, registry, rel)? {
                 unsettled.insert(rel.clone());
             }
         }
+        // Whether the prune kept a row the parser for `extension` wrote.
+        let kept_rows_of = |extension: &str| -> Result<bool> {
+            for rel in &kept {
+                if indexed_hash_for(db, registry, rel, extension)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        // Asked before the transaction, not inside it. It is a deferred one, and where a deferred
+        // transaction starts with a read, its first write fails at once instead of waiting for
+        // another writer.
+        let record_txt = force || (refresh_txt && !kept_rows_of("txt")?);
         let marked: Vec<&str> = unsettled.iter().map(String::as_str).collect();
         let tx = db.begin_transaction()?;
         db.overwrite_content_hash(&marked, HASH_AWAITING_REPARSE)?;
@@ -2696,8 +2737,13 @@ pub fn rebuild_index(
             // (feature-65) After the `.docx` keys, in the same transaction: a run that fails on
             // a `.docx` key or on this one records no key and no mark (ADR-0029).
             db.write_pptx_table_break_policy(PPTX_TABLE_BREAK_POLICY)?;
-            // (feature-66) Last, in the same transaction (ADR-0030).
+            // (feature-66) After it, in the same transaction (ADR-0030).
             db.write_pptx_table_rows_policy(PPTX_TABLE_ROWS_POLICY)?;
+        }
+        if record_txt {
+            // (feature-70) After the `.pptx` keys, in the same transaction as the marks over the
+            // `.txt` rows this run could not settle.
+            db.write_txt_chunk_policy(TXT_CHUNK_POLICY)?;
         }
         tx.commit()?;
     }
@@ -3211,6 +3257,25 @@ pub(crate) const DOCX_TABLE_ROWS_POLICY: &str = "row-spans";
 /// carries its table rows. Absence or another value opens the one-time `.pptx` pass, announced
 /// with [`pptx_rows_reread_notice`] when this is the only stale `.pptx` key (ADR-0030).
 pub(crate) const PPTX_TABLE_ROWS_POLICY: &str = "row-spans";
+
+/// (feature-70) Recorded in `index_meta.txt_chunk_policy` once every `.txt` row of the index has
+/// been settled under the rule that cuts a long text at its paragraphs
+/// ([`crate::parser::text_split`]). Absence, which is every index written while a `.txt` file was
+/// one chunk, or another value opens the one-time `.txt` pass, which re-reads `.txt` rows only and
+/// announces itself with [`txt_reread_notice`] (ADR-0029). The final transaction writes the key
+/// after the `.pptx` ones, unless the prune kept a `.txt` row for another writer: then no key is
+/// written and the next run makes the pass again.
+///
+/// The value stands for everything that decides where a `.txt` file is cut. A change to any of it
+/// needs a new value, or the files cut the old way stay behind the unchanged fast path:
+///
+/// - the length over which a file is cut and the longest piece, one number, which is in the value
+///   ([`crate::parser::text_split::TEXT_PIECE_MAX_CHARS`]);
+/// - how many chunks a file may have ([`crate::parser::code::MAX_CHUNKS_PER_FILE`]) and how the
+///   pieces widen to stay within it ([`crate::parser::text_split::text_budget_for_at_most`]);
+/// - which piece is too thin to stand alone: the quality score and its threshold
+///   ([`crate::quality`]).
+pub(crate) const TXT_CHUNK_POLICY: &str = "paragraphs-1500-widen-pow2";
 
 /// (feature-62 introduced it for the `.docx` pass) The `content_hash` a row of a one-time pass
 /// (ADR-0029) carries when that pass could not settle it: skipped by the scan, failed to parse,

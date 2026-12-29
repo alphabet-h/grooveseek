@@ -4699,6 +4699,119 @@ fn the_rows_notices_count_the_documents_in_ascii() {
     assert_eq!(PPTX_TABLE_ROWS_POLICY, "row-spans");
 }
 
+/// feature-70 (M1): the key says how long a piece may be, so a change to that length cannot
+/// leave the rows cut under the old one behind the unchanged fast path.
+#[test]
+fn the_txt_chunk_policy_names_the_size_it_was_cut_with() {
+    use crate::parser::code::MAX_CHUNKS_PER_FILE;
+    use crate::parser::text_split::TEXT_PIECE_MAX_CHARS;
+    assert_eq!(
+        TXT_CHUNK_POLICY,
+        format!("paragraphs-{TEXT_PIECE_MAX_CHARS}-widen-pow2")
+    );
+    // Not in the value, but it decides the pieces too.
+    assert_eq!(
+        MAX_CHUNKS_PER_FILE, 512,
+        "raise TXT_CHUNK_POLICY and MD_CHUNK_POLICY together with this bound"
+    );
+}
+
+/// feature-70: how many pieces a pass expects a document to be cut into, from the chunks the
+/// index holds for it. A document it will not cut counts none.
+#[test]
+fn piece_estimates_come_from_the_stored_chunks() {
+    let row = |heading: Option<&str>, content: String| crate::parser::Chunk {
+        index: 0,
+        heading: heading.map(str::to_string),
+        level: heading.map(|_| 2),
+        content,
+        context: None,
+        line_range: None,
+        symbol_kind: None,
+        table_rows: None,
+    };
+    let x = |chars: usize| "x".repeat(chars);
+    let sections = |small: usize| -> Vec<crate::parser::Chunk> {
+        let mut rows: Vec<_> = (0..small).map(|_| row(Some("a"), x(1))).collect();
+        rows.push(row(Some("b"), x(20_000)));
+        rows
+    };
+    let long_heading = "h".repeat(201);
+    let took_in_a_section = format!("{}\n\n## 短\n\n{}", x(1500), x(492));
+    assert_eq!(took_in_a_section.chars().count(), 2000);
+    let cases: Vec<(&str, &str, Vec<crate::parser::Chunk>, usize)> = vec![
+        ("within a piece", "txt", vec![row(None, x(1500))], 0),
+        ("one long file", "txt", vec![row(None, x(20_000))], 14),
+        ("a budget of 3000", "txt", vec![row(None, x(400_000))], 134),
+        (
+            "a file already in pieces",
+            "txt",
+            (0..3).map(|_| row(None, x(1498))).collect(),
+            0,
+        ),
+        (
+            "4500 bytes, 1500 characters",
+            "txt",
+            vec![row(None, "字".repeat(1500))],
+            0,
+        ),
+        (
+            "a line a .txt has no heading for",
+            "txt",
+            vec![row(None, took_in_a_section.clone())],
+            2,
+        ),
+        ("no heading", "md", vec![row(None, x(2000))], 2),
+        (
+            "a lead that took in a short section",
+            "md",
+            vec![row(None, took_in_a_section)],
+            0,
+        ),
+        (
+            "one large section",
+            "md",
+            vec![
+                row(Some("a"), x(200)),
+                row(Some("b"), x(16_385)),
+                row(Some("c"), x(200)),
+            ],
+            11,
+        ),
+        (
+            "a section over a piece but under the threshold",
+            "md",
+            vec![row(Some("a"), x(5000)), row(Some("b"), x(16_385))],
+            11,
+        ),
+        (
+            "a section at the threshold",
+            "md",
+            vec![row(Some("a"), x(16_384))],
+            0,
+        ),
+        (
+            "a heading too long to repeat",
+            "md",
+            vec![row(Some(&long_heading), x(20_000))],
+            0,
+        ),
+        ("a budget wider than the section", "md", sections(509), 0),
+        ("no room for a budget", "md", sections(511), 0),
+        ("another format", "docx", vec![row(Some("a"), x(20_000))], 0),
+    ];
+    let db = reparse_db();
+    for (i, (what, extension, rows, expected)) in cases.into_iter().enumerate() {
+        let rel = format!("{i}.{extension}");
+        write_row(&db, &rel, "h", &rows);
+        assert_eq!(
+            estimated_pieces_of(&db, &rel, extension).unwrap(),
+            expected,
+            "{what}"
+        );
+    }
+}
+
 /// (#544 C2/C3, P1-X) Only "not found" and "not a directory" (a file where a directory on
 /// the way was) say a path is gone; any other failed stat says nothing about it.
 #[test]
@@ -6783,6 +6896,93 @@ fn a_forced_run_that_keeps_a_row_marks_it_and_leaves_the_run_wide_records_pendin
     );
     assert_eq!(db.read_declared_fields().unwrap(), None);
     assert_eq!(db.read_frontmatter_policy().unwrap(), None);
+}
+
+/// feature-70: a `.txt` row the prune kept is left as the other writer wrote it, and the run
+/// does not record the `.txt` key over it, so the next run makes the pass again. A kept row of
+/// another format holds nothing of the `.txt` pass back.
+#[test]
+fn a_kept_txt_row_holds_the_text_policy_back() {
+    for (kept, recorded) in [("g1.txt", None), ("g1.md", Some(TXT_CHUNK_POLICY))] {
+        let tmp = mk_tmp("f70-kept-txt");
+        let kb = tmp.0.join("kb");
+        std::fs::create_dir_all(&kb).unwrap();
+        write_file(&kb, "x.txt", "plain body\n");
+        let (db, other) = two_connections(&tmp);
+        // Not a sha256, so no file on disk pairs with it as a rename.
+        write_row(&db, kept, "h-g1", &[]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let progress = progress::ProgressReporter::with_callback(Box::new(move |event| {
+            if is_last_loop_event(&event) && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                other.overwrite_content_hash(&[kept], "changed").unwrap();
+            }
+        }));
+        let registry = Registry::from_enabled(&["md".into(), "txt".into()]).unwrap();
+        let result = prune_run(&db, &kb, &registry, false, progress);
+
+        assert_eq!(result.kept_changed, 1, "{kept}: {result:?}");
+        assert_eq!(
+            id_hash(&db, kept).map(|(_, h)| h).as_deref(),
+            Some("changed"),
+            "{kept} was pruned or marked"
+        );
+        assert_eq!(
+            db.read_txt_chunk_policy().unwrap().as_deref(),
+            recorded,
+            "{kept}"
+        );
+
+        let quiet = progress::ProgressReporter::new(progress::ProgressMode::Quiet);
+        prune_run(&db, &kb, &registry, false, quiet);
+        assert_eq!(id_hash(&db, kept), None, "{kept}");
+        assert_eq!(
+            db.read_txt_chunk_policy().unwrap().as_deref(),
+            Some(TXT_CHUNK_POLICY),
+            "{kept}"
+        );
+    }
+}
+
+/// feature-70: under `--force` a kept `.txt` row is marked like any other kept row, and the key
+/// is recorded. The row reaches the snapshot through a trigger, as in the forced test above.
+#[test]
+fn a_forced_run_marks_a_kept_txt_row_and_records_the_text_policy() {
+    let tmp = mk_tmp("f70-kept-txt-force");
+    let kb = tmp.0.join("kb");
+    std::fs::create_dir_all(&kb).unwrap();
+    write_file(&kb, "x.txt", "plain body\n");
+    let (db, other) = two_connections(&tmp);
+    db.execute_for_test(concat!(
+        "CREATE TRIGGER write_ghost_after_reset AFTER INSERT ON index_meta ",
+        "WHEN NEW.key = 'declared_fields_pass' ",
+        "BEGIN INSERT INTO documents (path, tags, content_hash, last_indexed) ",
+        "VALUES ('ghost.txt', '[]', 'h-ghost', '2026-01-01T00:00:00Z'); END;"
+    ))
+    .unwrap();
+    let progress = on_first_scanning(move || {
+        other
+            .execute_for_test("DROP TRIGGER write_ghost_after_reset;")
+            .unwrap();
+        assert_eq!(
+            other
+                .overwrite_content_hash(&["ghost.txt"], "changed")
+                .unwrap(),
+            1,
+            "the trigger did not write ghost.txt before the snapshot"
+        );
+    });
+    let registry = Registry::from_enabled(&["md".into(), "txt".into()]).unwrap();
+    let result = prune_run(&db, &kb, &registry, true, progress);
+
+    assert_eq!(result.kept_changed, 1, "{result:?}");
+    assert_eq!(
+        id_hash(&db, "ghost.txt").map(|(_, h)| h).as_deref(),
+        Some(HASH_AWAITING_REPARSE)
+    );
+    assert_eq!(
+        db.read_txt_chunk_policy().unwrap().as_deref(),
+        Some(TXT_CHUNK_POLICY)
+    );
 }
 
 /// A forced run marks each row its prune keeps in the transaction of the prune batch that

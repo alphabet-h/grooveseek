@@ -447,6 +447,56 @@ impl Database {
         Ok(())
     }
 
+    /// `index_meta.txt_chunk_policy` (feature-70): how the `.txt` files of this index were cut
+    /// into chunks, recorded by [`crate::indexer::rebuild_index`] after the `.pptx` keys. `None` =
+    /// never recorded, which is every index written while a `.txt` file was one chunk.
+    pub fn read_txt_chunk_policy(&self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'txt_chunk_policy'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Records `index_meta.txt_chunk_policy` (feature-70), replacing any value already there
+    /// (INSERT OR REPLACE).
+    pub fn write_txt_chunk_policy(&self, policy: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('txt_chunk_policy', ?1)",
+            params![policy],
+        )?;
+        Ok(())
+    }
+
+    /// `index_meta.md_chunk_policy` (feature-70): how the long sections of the Markdown files of
+    /// this index were cut into chunks. `None` = never recorded, which is every index written
+    /// while a section was one chunk at any length.
+    pub fn read_md_chunk_policy(&self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'md_chunk_policy'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Records `index_meta.md_chunk_policy` (feature-70), replacing any value already there
+    /// (INSERT OR REPLACE).
+    pub fn write_md_chunk_policy(&self, policy: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('md_chunk_policy', ?1)",
+            params![policy],
+        )?;
+        Ok(())
+    }
+
     /// `index_meta.declared_fields` (feature-58): the sorted JSON array of key
     /// names `groove-schema.toml` declared when the index was last completed.
     /// `None` = never recorded, which is every index written before 1.9.0.

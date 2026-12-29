@@ -15,6 +15,7 @@
 
 use std::ops::Range;
 
+use super::code::MAX_CHUNKS_PER_FILE;
 use crate::quality::{
     DEFAULT_QUALITY_THRESHOLD, QualityProfile, chunk_quality_score, passes_quality_filter,
 };
@@ -71,6 +72,28 @@ pub(crate) fn text_budget_for_at_most(
         budget = budget.saturating_mul(2);
     }
     Some(budget)
+}
+
+/// About how many pieces a file whose chunks have these `sizes`, in characters, will be cut into
+/// when the ones over `threshold` are split under the budget [`text_budget_for_at_most`] gives
+/// them. A chunk that stays whole counts none.
+///
+/// Close to it, not equal: where the cuts fall depends on the text, which this does not read.
+pub(crate) fn estimated_pieces(sizes: &[usize], threshold: usize) -> usize {
+    let over = || sizes.iter().filter(|&&size| size > threshold);
+    let weight = over().sum();
+    let Some(budget) = text_budget_for_at_most(
+        weight,
+        TEXT_PIECE_MAX_CHARS,
+        MAX_CHUNKS_PER_FILE,
+        sizes.len(),
+    ) else {
+        return 0;
+    };
+    over()
+        .filter(|&&size| size > budget)
+        .map(|size| size.div_ceil(budget))
+        .sum()
 }
 
 /// A place in the text, in bytes and in characters. The two advance together, so the length of

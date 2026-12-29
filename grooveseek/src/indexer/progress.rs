@@ -82,7 +82,9 @@ pub enum ProgressMode {
 ///   seconds from the seventh retry on) gives 420 seconds with the defaults
 ///   and `11 * timeout_seconds + 660` seconds at `max_retries = 10`. Both are
 ///   estimates from the constants, per batch; multiply by the number of
-///   batches the document needs. FastEmbed has no retry loop.
+///   batches the document needs. FastEmbed has no retry loop. One large
+///   document can still take minutes there: a long text is cut into up to
+///   [`crate::parser::code::MAX_CHUNKS_PER_FILE`] pieces, each embedded.
 /// - A document whose move requires it to be parsed again (a rename across
 ///   parsers, or any rename under the static context mode) is re-parsed
 ///   before the run looks at the flag, so the moved document does not keep
