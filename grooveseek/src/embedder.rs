@@ -275,6 +275,21 @@ impl OpenAiCompatibleConfig {
 /// indexer or search pipeline about that provider.
 trait EmbeddingProvider: Send {
     fn embed_documents(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    /// (feature-70) [`EmbeddingProvider::embed_documents`], calling `after_slice` as soon as a
+    /// slice of `texts` has been embedded, with the number of texts in it. The default embeds the
+    /// whole call as one slice; a provider that cuts a call up overrides it. A slice that fails is
+    /// not reported.
+    fn embed_documents_observed(
+        &mut self,
+        texts: &[&str],
+        after_slice: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Vec<f32>>> {
+        let embeddings = self.embed_documents(texts)?;
+        after_slice(texts.len());
+        Ok(embeddings)
+    }
+
     fn embed_query(&mut self, text: &str) -> Result<Vec<f32>>;
 
     /// Embed several queries, in order. The default asks
@@ -454,9 +469,21 @@ fn embed_truncated(
 
 impl<M: FastEmbedModel> EmbeddingProvider for FastEmbedProvider<M> {
     fn embed_documents(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.embed_documents_observed(texts, &mut |_| {})
+    }
+
+    fn embed_documents_observed(
+        &mut self,
+        texts: &[&str],
+        after_slice: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Vec<f32>>> {
         let batch = self.choice.batch_size();
         let model = &mut self.model;
-        embed_truncated(texts, batch, |slice| model.embed_batch(slice, batch))
+        embed_truncated(texts, batch, |slice| {
+            let vectors = model.embed_batch(slice, batch)?;
+            after_slice(slice.len());
+            Ok(vectors)
+        })
     }
 
     fn embed_query(&mut self, text: &str) -> Result<Vec<f32>> {
@@ -737,7 +764,15 @@ impl OpenAiCompatibleProvider {
         Ok(self.client.as_ref().expect("client initialized above"))
     }
 
-    fn embed(&mut self, texts: &[&str], model: &str) -> Result<Vec<Vec<f32>>> {
+    /// Embed `texts` one batch at a time, in order. (feature-70) `after_batch` is called with the
+    /// number of texts in a batch once its vectors have arrived, which is after any retries and the
+    /// waits between them.
+    fn embed(
+        &mut self,
+        texts: &[&str],
+        model: &str,
+        after_batch: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -749,7 +784,10 @@ impl OpenAiCompatibleProvider {
         let mut embeddings = Vec::with_capacity(texts.len());
         for batch in texts.chunks(OPENAI_COMPATIBLE_BATCH_SIZE) {
             match self.embed_batch(batch, model) {
-                Ok(batch_embeddings) => embeddings.extend(batch_embeddings),
+                Ok(batch_embeddings) => {
+                    embeddings.extend(batch_embeddings);
+                    after_batch(batch.len());
+                }
                 Err(error) if !embeddings.is_empty() && error.is::<EmbedInputRejected>() => {
                     return Err(error.context(RejectedAfterAccepting {
                         accepted_inputs: embeddings.len(),
@@ -916,13 +954,21 @@ impl OpenAiCompatibleProvider {
 
 impl EmbeddingProvider for OpenAiCompatibleProvider {
     fn embed_documents(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.embed_documents_observed(texts, &mut |_| {})
+    }
+
+    fn embed_documents_observed(
+        &mut self,
+        texts: &[&str],
+        after_slice: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Vec<f32>>> {
         let model = self.config.document_model.clone();
-        self.embed(texts, &model)
+        self.embed(texts, &model, after_slice)
     }
 
     fn embed_query(&mut self, text: &str) -> Result<Vec<f32>> {
         let model = self.config.query_model.clone();
-        let mut embeddings = self.embed(&[text], &model)?;
+        let mut embeddings = self.embed(&[text], &model, &mut |_| {})?;
         embeddings
             .pop()
             .ok_or_else(|| anyhow::anyhow!("embedding returned empty result"))
@@ -930,7 +976,7 @@ impl EmbeddingProvider for OpenAiCompatibleProvider {
 
     fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let model = self.config.query_model.clone();
-        self.embed(texts, &model)
+        self.embed(texts, &model, &mut |_| {})
     }
 
     /// One document-side embed of [`ENDPOINT_PROBE_TEXT`], through the same
@@ -1384,7 +1430,18 @@ impl Embedder {
     /// its `document_model`. Queries go through [`Embedder::embed_single`] or
     /// [`Embedder::embed_queries`].
     pub fn embed_texts(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        match self.provider.embed_documents(texts) {
+        self.embed_texts_observed(texts, &mut |_| {})
+    }
+
+    /// (feature-70) [`Embedder::embed_texts`] for a caller that measures how fast a long call goes:
+    /// `after_slice` is called as soon as the provider has embedded a slice of `texts`, with the
+    /// number of texts in it. The counts below take it for a call of [`Embedder::embed_texts`].
+    pub(crate) fn embed_texts_observed(
+        &mut self,
+        texts: &[&str],
+        after_slice: &mut dyn FnMut(usize),
+    ) -> Result<Vec<Vec<f32>>> {
+        match self.provider.embed_documents_observed(texts, after_slice) {
             Ok(embeddings) => {
                 self.documents_embedded += 1;
                 self.texts_embedded += texts.len() as u64;
@@ -2267,6 +2324,26 @@ mod tests {
             })
             .collect();
         assert_eq!(batch_sizes, vec![64, 64, 1]);
+        handle.join().expect("mock server thread");
+    }
+
+    /// (feature-70) Every request the endpoint answers is reported, with its own size.
+    #[test]
+    fn openai_compatible_reports_each_batch() {
+        let texts: Vec<String> = (0..129).map(|index| format!("text-{index}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let (endpoint, _captured, handle) = mock_batching_server(3, 2);
+        let mut embedder = Embedder::with_settings(EmbeddingSettings::openai_compatible(
+            openai_config(endpoint, 2, Duration::from_secs(1)),
+        ))
+        .expect("build embedder");
+
+        let mut slices = Vec::new();
+        let vectors = embedder
+            .embed_texts_observed(&refs, &mut |pieces| slices.push(pieces))
+            .expect("embed large batch");
+        assert_eq!(vectors.len(), 129);
+        assert_eq!(slices, vec![64, 64, 1]);
         handle.join().expect("mock server thread");
     }
 
@@ -3438,6 +3515,42 @@ mod tests {
         let sizes: Vec<usize> = p.model.seen.iter().map(Vec::len).collect();
         assert_eq!(sizes, vec![32, 8]);
         assert_eq!(vectors.len(), 40);
+    }
+
+    /// (feature-70) Every call the model answers is reported, with its own size, and the vectors
+    /// are the ones [`EmbeddingProvider::embed_documents`] returns. A call that fails is not
+    /// reported.
+    #[test]
+    fn fastembed_provider_reports_each_slice() {
+        let texts: Vec<String> = (0..40).map(|i| "x".repeat(i + 1)).collect();
+        let docs: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+        let mut slices = Vec::new();
+        let observed = recording_provider()
+            .embed_documents_observed(&docs, &mut |pieces| slices.push(pieces))
+            .expect("embed documents");
+        assert_eq!(slices, vec![32, 8]);
+        let plain = recording_provider()
+            .embed_documents(&docs)
+            .expect("embed documents");
+        assert_eq!(observed, plain);
+
+        struct FailingModel;
+        impl FastEmbedModel for FailingModel {
+            fn embed_batch(&mut self, texts: &[&str], _batch: usize) -> Result<Vec<Vec<f32>>> {
+                anyhow::ensure!(texts.len() == 32, "the second call fails");
+                Ok(vec![vec![1.0]; 32])
+            }
+        }
+        let mut failing = FastEmbedProvider {
+            model: FailingModel,
+            choice: ModelChoice::BgeSmallEnV15,
+        };
+        let mut slices = Vec::new();
+        failing
+            .embed_documents_observed(&docs, &mut |pieces| slices.push(pieces))
+            .expect_err("the second call fails");
+        assert_eq!(slices, vec![32]);
     }
 
     /// (kuriya 921) The count cap cuts where the character bound does not: 40 texts
@@ -4783,6 +4896,41 @@ mod tests {
             Embedder::from_provider(Box::new(RefusingAfterAcceptingProvider), identity);
         assert!(partial.embed_texts(&["a", "b"]).is_err());
         assert_eq!(partial.texts_embedded(), 0);
+    }
+
+    /// (feature-70) A provider that cuts nothing reports one slice, and the counts move the way
+    /// they do for [`Embedder::embed_texts`], for a call that succeeds and for one that is refused.
+    #[test]
+    fn embed_texts_observed_counts_like_embed_texts() {
+        let identity = EmbeddingSettings::fastembed(ModelChoice::BgeSmallEnV15).identity;
+        let counts = |e: &Embedder| {
+            (
+                e.documents_embedded(),
+                e.texts_embedded(),
+                e.documents_refused_after_accepting(),
+            )
+        };
+
+        let mut plain = Embedder::from_provider(Box::new(StubProvider), identity.clone());
+        let expected = plain.embed_texts(&["a", "b", "c"]).unwrap();
+        let mut watched = Embedder::from_provider(Box::new(StubProvider), identity.clone());
+        let mut slices = Vec::new();
+        let vectors = watched
+            .embed_texts_observed(&["a", "b", "c"], &mut |pieces| slices.push(pieces))
+            .unwrap();
+        assert_eq!(vectors, expected);
+        assert_eq!(slices, vec![3]);
+        assert_eq!(counts(&watched), (1, 3, 0));
+        assert_eq!(counts(&watched), counts(&plain));
+
+        let mut refused =
+            Embedder::from_provider(Box::new(RefusingAfterAcceptingProvider), identity);
+        let mut slices = Vec::new();
+        refused
+            .embed_texts_observed(&["a"], &mut |pieces| slices.push(pieces))
+            .expect_err("refused");
+        assert!(slices.is_empty(), "{slices:?}");
+        assert_eq!(counts(&refused), (0, 0, 1));
     }
 
     /// (AW-04) What an MCP reply may say about an embedding error: a non-2xx

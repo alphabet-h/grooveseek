@@ -140,6 +140,7 @@ pub(super) fn index_single_disk_entry(
         declared,
         row_dropped_unless_updated,
         &mut ChunkVectorCounts::default(),
+        None,
     )
     .map(|r| r.result)
 }
@@ -510,6 +511,7 @@ pub(super) fn reindex_single_file_checked_explained(
         DeclaredSet::FromIndex,
         row_dropped_unless_updated,
         counts,
+        None,
     )
 }
 

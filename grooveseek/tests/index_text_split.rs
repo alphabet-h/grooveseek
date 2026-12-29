@@ -939,3 +939,102 @@ fn every_piece_of_a_section_is_found_by_its_heading() {
         );
     }
 }
+
+// feature-70: how long a pass says it will take. No test reads the time itself.
+
+/// The start of the line that says how long the pieces of a pass will take, whatever their number.
+const ESTIMATE: &str = "Re-embedding about ";
+
+/// feature-70: once a pass has embedded enough to know its speed, it says how long the pieces it
+/// announced will take: once, not under `--quiet`, and not in a run that ends before that.
+#[test]
+fn the_pass_estimates_its_time_once() {
+    let text = vec![para("bittern", 1498); 100].join("\n\n");
+    let files = [("long.txt", text.as_str())];
+    let fx = index_of_whole_files("groove-f70-estimate", &files);
+    let stderr = index_stderr(&fx);
+    assert!(
+        stderr.contains("(at least about 100 pieces in 1 document(s))"),
+        "{stderr}"
+    );
+    let line = "Re-embedding about 100 pieces: estimated ";
+    assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(ESTIMATE).count(), 1, "{stderr}");
+
+    let fx = index_of_whole_files("groove-f70-estimate-quiet", &files);
+    let out = fx
+        .cmd()
+        .args(["index", "--quiet", "--kb-path"])
+        .arg(fx.kb())
+        .output()
+        .expect("spawn groove index --quiet");
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(column(&fx, "long.txt", "content").len(), 100);
+    assert!(!stderr.contains(ESTIMATE), "{stderr}");
+
+    let short = long_txt();
+    let fx = index_of_whole_files("groove-f70-estimate-short", &[("long.txt", &short)]);
+    let stderr = index_stderr(&fx);
+    assert_eq!(column(&fx, "long.txt", "content").len(), 3);
+    assert!(!stderr.contains(ESTIMATE), "{stderr}");
+}
+
+/// feature-70: a run that owes both passes says one time for the pieces of both.
+#[test]
+fn the_estimate_covers_the_pieces_of_both_passes() {
+    let md = format!("## A\n\n{}\n", huge());
+    let txt = vec![para("bittern", 1498); 20].join("\n\n");
+    let fx = index_of_whole_sections(
+        "groove-f70-estimate-both",
+        &[("a.md", &md), ("b.txt", &txt)],
+    );
+    delete_meta(&fx, TXT_KEY);
+
+    let stderr = index_stderr(&fx);
+    for announced in ["about 20 pieces in 1 ", "about 12 pieces in 1 "] {
+        assert!(stderr.contains(announced), "{announced}:\n{stderr}");
+    }
+    let line = "Re-embedding about 32 pieces: estimated ";
+    assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(ESTIMATE).count(), 1, "{stderr}");
+}
+
+/// feature-70: a document the pass embeds for another reason than the cut is not in the announced
+/// number of pieces, so it does not use up the ones the estimate is about.
+#[test]
+fn documents_changed_for_another_reason_do_not_hide_the_estimate() {
+    let sections = |word: &str| -> Vec<String> { vec![para(word, 100); 60] };
+    let md: String = sections("alpaca")
+        .iter()
+        .map(|body| format!("## A\n\n{body}\n\n"))
+        .collect();
+    let txt = vec![para("bittern", 1498); 20].join("\n\n");
+    let files = [
+        ("a-old.md", md.as_str()),
+        ("b.txt", txt.as_str()),
+        ("c.txt", txt.as_str()),
+    ];
+    let fx = fixture("groove-f70-estimate-other", &files, TXT);
+    index_stderr(&fx);
+    let old = sections("dormouse");
+    let rows: Vec<(Option<&str>, Option<u8>, &str)> = old
+        .iter()
+        .map(|body| (Some("A"), Some(2), body.as_str()))
+        .collect();
+    write_old_rows(&fx, "a-old.md", md.as_bytes(), &rows);
+    for rel in ["b.txt", "c.txt"] {
+        write_old_rows(&fx, rel, txt.as_bytes(), &[(None, None, &txt)]);
+    }
+    delete_meta(&fx, TXT_KEY);
+    delete_meta(&fx, MD_KEY);
+
+    let stderr = index_stderr(&fx);
+    let line = "Re-embedding about 40 pieces: estimated ";
+    assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+    let first = stderr.find("  indexed: a-old.md (60 chunks)");
+    assert!(
+        first.is_some() && first < stderr.find(line),
+        "premise: the 60 chunks were embedded before the first piece of a pass:\n{stderr}"
+    );
+}

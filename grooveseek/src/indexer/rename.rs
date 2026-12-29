@@ -356,6 +356,7 @@ pub(super) fn read_crossed_rename_again_explained(
         // failure is always one of the verified bytes.
         true,
         counts,
+        None,
     )
 }
 

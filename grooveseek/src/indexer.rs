@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 use crate::db::{CasDelete, ChunkVector, Database, FrontmatterTopic, PathIdHash};
@@ -766,6 +766,11 @@ fn write_owed_metadata(
 /// plan that decided which chunks to embed ([`ChunkVectorCounts::of_plan`]) or, for the
 /// meta-only write, as every chunk kept ([`ChunkVectorCounts::all_reused`]). Callers that want
 /// it go through [`counted`], which keeps it only for an `Updated` result.
+///
+/// (feature-70) `after_slice` is called as soon as a slice of this document's chunks has been
+/// embedded, with the number of chunks in it and the time that took. The parse, the database and
+/// `after_slice` itself are not in that time ([`progress::PassRate`]). A caller that measures
+/// nothing passes `None`.
 #[allow(clippy::too_many_arguments)]
 fn index_single_disk_entry_explained(
     db: &Database,
@@ -778,6 +783,7 @@ fn index_single_disk_entry_explained(
     declared: DeclaredSet<'_>,
     row_dropped_unless_updated: bool,
     counts: &mut ChunkVectorCounts,
+    after_slice: Option<&mut dyn FnMut(usize, Duration)>,
 ) -> Result<Reindexed> {
     let force = mode == Reindex::Force;
     // (feature-62) A re-read a one-time pass asked for: past the fast path below, but not a
@@ -1177,6 +1183,12 @@ fn index_single_disk_entry_explained(
         .collect();
     let embed_result = if texts.is_empty() {
         Ok(Vec::new())
+    } else if let Some(after_slice) = after_slice {
+        let mut since = Instant::now();
+        embedder.embed_texts_observed(&texts, &mut |pieces| {
+            after_slice(pieces, since.elapsed());
+            since = Instant::now();
+        })
     } else {
         embedder.embed_texts(&texts)
     };
@@ -2286,6 +2298,9 @@ pub fn rebuild_index(
     // returns. MCP holds the embedder's lock for the whole run (`server.rs`), so no
     // watcher embed falls in between.
     let embedded_since = EmbeddedBaseline::read(embedder);
+    // (feature-70) How fast the pieces the notices above announced go.
+    let mut pass_rate =
+        progress::PassRate::new(rereads.values().map(|reread| reread.pieces).sum::<usize>());
 
     // Track paths we visit so we can detect deletions later.
     let mut visited_paths: HashSet<String> = HashSet::new();
@@ -2373,6 +2388,18 @@ pub fn rebuild_index(
         // accepted part of this file first.
         let refused_after_accepting_before = embedder.documents_refused_after_accepting();
         let crossed = crossed_parser_renames.contains(&entry.rel);
+        // (feature-70) Only a document whose pieces were announced is timed. Any other one embedded
+        // in this run, a re-read one with nothing to split included, would count its chunks
+        // against pieces that are still to come.
+        let announced = rereads
+            .get(&entry.rel)
+            .is_some_and(|reread| reread.pieces > 0);
+        let mut time_slice = |pieces: usize, took: Duration| {
+            if let Some(line) = pass_rate.after_slice(pieces, took) {
+                progress.announce(&line);
+            }
+        };
+        let after_slice = announced.then_some(&mut time_slice as &mut dyn FnMut(usize, Duration));
         // (feature-69, kuriya 621) `counts` says how many of an updated document's chunks were
         // embedded and how many reused, from the document's own plan.
         let CountedReindex {
@@ -2398,6 +2425,7 @@ pub fn rebuild_index(
                 },
                 crossed,
                 counts,
+                after_slice,
             )
         })?;
         // (codex P2 round 9 on PR #291) Before the match below decides what this entry counts

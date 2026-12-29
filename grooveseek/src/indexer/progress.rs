@@ -40,6 +40,7 @@
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Caller-facing intent for progress output.
 #[derive(Debug, Clone, Copy)]
@@ -747,9 +748,129 @@ fn saturating_usize(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
+/// (feature-70) How many pieces a run embeds before [`PassRate`] trusts its speed: as many as one
+/// call to BGE-M3 takes ([`crate::embedder::ModelChoice::batch_size`]). On fewer, a first document
+/// of two or three pieces would decide it alone.
+const PASS_RATE_MIN_PIECES: usize = 8;
+
+/// (feature-70) How fast a run embeds the pieces its one-time passes over long text announced, and
+/// the one line that says how long all of them will take. The speed is measured, not assumed:
+/// between models, machines and endpoints the time of a piece differs by orders of magnitude.
+pub(super) struct PassRate {
+    /// The pieces the notices of the passes announced, together.
+    planned: usize,
+    /// The pieces embedded so far, and the time the embedding of them took.
+    embedded: usize,
+    took: Duration,
+    said: bool,
+}
+
+impl PassRate {
+    /// `planned` is what the run announced: 0 for a run with nothing to split, which gets no line.
+    pub(super) fn new(planned: usize) -> Self {
+        Self {
+            planned,
+            embedded: 0,
+            took: Duration::ZERO,
+            said: false,
+        }
+    }
+
+    /// Count a slice of `pieces` that took `took` to embed. Returns the line the first time
+    /// [`PASS_RATE_MIN_PIECES`] are reached with some of the announced pieces still to come, and
+    /// `None` at every other call. The time in it is that of all the announced pieces, the ones
+    /// already embedded included. ASCII only: it goes to stderr.
+    pub(super) fn after_slice(&mut self, pieces: usize, took: Duration) -> Option<String> {
+        self.embedded += pieces;
+        self.took += took;
+        if self.said || self.embedded < PASS_RATE_MIN_PIECES || self.embedded >= self.planned {
+            return None;
+        }
+        self.said = true;
+        let whole = self
+            .took
+            .mul_f64(self.planned as f64 / self.embedded as f64);
+        Some(format!(
+            "Re-embedding about {} pieces: estimated {} at the current rate",
+            self.planned,
+            rough_duration(whole)
+        ))
+    }
+}
+
+/// (feature-70) `d` as a person says it: whole seconds, rounded up and at least one, below a
+/// minute; from there minutes, rounded to the nearest, and hours with what is left in minutes.
+pub(super) fn rough_duration(d: Duration) -> String {
+    let secs = d.as_nanos().div_ceil(1_000_000_000).max(1);
+    if secs < 60 {
+        return format!("{secs} s");
+    }
+    // Rounded before the hours are taken out, so 59 min 50 s is an hour and not 60 minutes.
+    let minutes = (secs + 30) / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_estimate_waits_for_eight_pieces_and_is_said_once() {
+        let mut rate = PassRate::new(100);
+        assert_eq!(rate.after_slice(5, Duration::from_secs(5)), None);
+        // One second a piece.
+        assert_eq!(
+            rate.after_slice(5, Duration::from_secs(5)).as_deref(),
+            Some("Re-embedding about 100 pieces: estimated 2 min at the current rate")
+        );
+        assert_eq!(rate.after_slice(50, Duration::from_secs(1)), None);
+        // Nothing left to wait for: no line.
+        assert_eq!(
+            PassRate::new(10).after_slice(10, Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(
+            PassRate::new(0).after_slice(10, Duration::from_secs(10)),
+            None
+        );
+    }
+
+    /// Eight pieces are enough, and every slice so far decides the speed, not the last one alone.
+    #[test]
+    fn the_estimate_averages_over_every_slice_so_far() {
+        let mut rate = PassRate::new(80);
+        assert_eq!(rate.after_slice(4, Duration::from_secs(1)), None);
+        assert_eq!(
+            rate.after_slice(4, Duration::from_secs(3)).as_deref(),
+            Some("Re-embedding about 80 pieces: estimated 40 s at the current rate")
+        );
+    }
+
+    #[test]
+    fn rough_duration_rounds_seconds_up_and_minutes_to_the_nearest() {
+        for (millis, text) in [
+            (0, "1 s"),
+            (400, "1 s"),
+            (45_000, "45 s"),
+            (59_000, "59 s"),
+            (59_500, "1 min"),
+            (89_000, "1 min"),
+            (90_000, "2 min"),
+            (100_000, "2 min"),
+            (3_569_000, "59 min"),
+            (3_590_000, "1 h"),
+            (3_600_000, "1 h"),
+            (3_660_000, "1 h 1 min"),
+            (7_190_000, "2 h"),
+            (13_800_000, "3 h 50 min"),
+        ] {
+            assert_eq!(rough_duration(Duration::from_millis(millis)), text);
+        }
+    }
 
     #[test]
     fn test_from_cli_flags_default() {
