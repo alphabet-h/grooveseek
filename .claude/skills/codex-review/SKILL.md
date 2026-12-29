@@ -200,11 +200,11 @@ plugin の agent 定義は `task` だけを forward し、`adversarial-review` �
 plugin の更新で壊れる:
 
 ```bash
-S=<scratchpad>; rm -f "$S/local-1.out" "$S/local-1.err" || exit 1
+S="<scratchpad>"; rm -f "$S/local-1.out" "$S/local-1.err" || exit 1
 CODEX_PLUGIN=$(ls -d ~/.claude/plugins/cache/openai-codex/codex/*/ | sort -V | tail -1)
 MODELS=$(codex debug models | jq -r '[.models[] | select(.visibility == "list")] | sort_by(.priority)[].slug' | tr -d '\r'); echo "models:" $MODELS
 MODEL=${MODELS%%$'\n'*}
-test -n "$MODEL" && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model "$MODEL" --cwd <abs repo> "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; rc=$?; echo "exit=$rc"; (exit $rc)
+test -n "$MODEL" && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model "$MODEL" --cwd "<abs repo>" "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; rc=$?; echo "exit=$rc"; (exit $rc)
 ```
 
 - path は `ls | sort -V | tail -1` で解決する。`${CLAUDE_PLUGIN_ROOT}` は plugin 自身の command /
