@@ -76,6 +76,9 @@ form.
   *(2026-10-17, v1.20.0)* `.docx` needed a fourth key and met this condition; the
   keys stay per format, for the reasons in
   [ADR-0030](0030-mark-table-rows-per-chunk.md).
+  *(2026-12-29, v1.25.0)* `.txt` and Markdown needed a catch-up and met this
+  condition; the keys stay per format, for the reasons in
+  [ADR-0033](0033-split-long-text-at-paragraphs.md).
 - **Tests hold it**: `grooveseek/src/indexer.rs` (the predicates and the
   notice), `grooveseek/src/db.rs` (the key) and
   `grooveseek/tests/index_pptx_table_policy.rs` (the runs, the cross-format
