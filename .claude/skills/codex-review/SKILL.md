@@ -202,13 +202,20 @@ plugin の更新で壊れる:
 ```bash
 S=<scratchpad>
 CODEX_PLUGIN=$(ls -d ~/.claude/plugins/cache/openai-codex/codex/*/ | sort -V | tail -1)
-node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model gpt-5.6-terra --cwd <abs repo> "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; echo exit=$?
+MODEL=$(codex debug models | jq -r '[.models[] | select(.visibility == "list")] | min_by(.priority).slug // empty'); echo "model=$MODEL"
+[ -n "$MODEL" ] && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model "$MODEL" --cwd <abs repo> "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; echo exit=$?
 ```
 
 - path は `ls | sort -V | tail -1` で解決する。`${CLAUDE_PLUGIN_ROOT}` は plugin 自身の command /
   agent の中でしか定義されず、version の directory を literal で書くと plugin の更新で外れる
-- `--model` は明示する。既定の `gpt-6-astra` は混雑で落ちることがあり、`gpt-5.3-codex*` は ChatGPT
-  アカウントで 400。通る model の表と runtime の罠は `.dev/knowledge/codex-plugin-review-model-pitfalls.md` (KB の記録。DT には無い)
+- `--model` は明示し、**名前は直書きせず `codex debug models` から選ぶ** (`list` の中で `priority` が最小のもの)。
+  使える model は Codex CLI の版で変わり、一覧に無い名前は 400 (`model_not_in_accessible_catalog`) で
+  review の前に止まる。直書きの名前は CLI を更新しなくても一覧から消えた (kuriya #1329)
+- `~/.codex/config.toml` の既定に任せない。desktop app と共有の file なので、app の側の新しい model 名が入っていると
+  CLI では 400 になる。`~/.codex/models_cache.json` も app と CLI が上書きし合うので、一覧として読まない
+- `model=` が空なら review は打たれず `exit=1` になる。`codex debug models` を単独で打って error を読む
+- `Selected model is at capacity` で落ちたら、`codex debug models` の次の `list` を `--model` に渡して打ち直す。
+  model ごとの記録と runtime の罠は `.dev/knowledge/codex-plugin-review-model-pitfalls.md` (KB の記録。DT には無い)
   (ここに写さない)
 - **focus は Write で file にして `"$(cat file)"` で渡す**。二重引用符の中に直接書くと backtick が
   command substitution される (`tune: command not found`、kuriya trap #159)
