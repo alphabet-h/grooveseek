@@ -18,14 +18,15 @@ reranker = "bge-v2-m3"
 # query, override it with the MCP tool's `rerank` parameter, or by naming
 # `--reranker` on the command line — `--reranker none` opts that query out.
 # Reranking takes time in proportion to the candidates it scores and to their
-# length: about 1.6 s per candidate of 512 tokens on the machine it was
+# length: about 1.6 to 2.5 s per candidate of 512 tokens on the machine it was
 # measured on, and far less for short ones. A search scores `limit * 5`
-# candidates, or 50 if that is more. The model scores at
-# most 16 of them at a time, which bounds the memory it needs.
+# candidates, or 50 if that is more, as far as the index has that many chunks.
+# The model scores at most 16 of them at a time, which bounds the memory it needs.
 # With a very large .txt in the knowledge base the candidates are its pieces, up
-# to 512 tokens each: over three .txt files of 50 MiB a search with the default
-# limit took about 110 s on that machine, and one with `--limit 1000` took about
-# 17 minutes and 4.4 GB of committed memory.
+# to 512 tokens each. Over three .txt files of 50 MiB (411 pieces) a search with
+# the default limit took about 110 s on that machine (50 candidates, 3.8 GB of
+# committed memory), and one with `--limit 1000` about 17 minutes (all 411
+# pieces, 4.4 GB).
 rerank_by_default = true
 fastembed_cache_dir = "/home/you/.cache/huggingface/hub"
 

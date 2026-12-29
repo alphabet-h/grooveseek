@@ -183,9 +183,9 @@ MCP の `rebuild_index` でも同じ読み直しが走るが、告知が出ず�
 | 2 万字の `.txt` 1,000 本 (外挿) | 約 19 分 | 約 4.4 時間 |
 | 50 MiB の `.txt` 1 本 | 約 35 秒 | 約 4 分半 |
 
-1 片あたりの時間は、モデル・機械・endpoint で桁が変わる。変わっていない `.txt` と `.md` をすべて読んで parse する時間 (`.md` なら 1 万本で最大約 15 秒、外挿) と、別の理由で変わる chunk の分は、これに加わる。
+1 片あたりの時間は、モデル・機械・endpoint で桁が変わる。テキストの言語でも変わる: BGE-small では、日本語の片は token が多いので、英文の片の 3 倍近くかかった。変わっていない `.txt` と `.md` をすべて読んで parse する時間 (`.md` なら、測った機械で 1 万本あたり最大約 15 秒、外挿) と、別の理由で変わる chunk の分は、これに加わる。
 
-**run が出す行。** `groove index` は文書を処理する前に、読み直す形式ごとに 1 行を出す: `.txt` は `Re-reading N unchanged .txt document(s) once: ... (at least about P pieces in M document(s))`、`.md` も同じ形。片の数は、文に `at least` とあっても目安として読むこと。保存済みの長さから見積もった数で、段落の長さが片の半分を少し超える (750 字くらい) テキストでは実際の片が 2 倍くらいになることがあり、1,500 字を少し超えただけのファイルは 1 片多く数えることがある。最初の何回かの batch を embed した後に、時間の行がもう 1 つ出る。例: `Re-embedding about 1440 pieces: estimated 22 min at the current rate`。これは読み直し全体の時間で、もう済んだ片も含む。残り時間ではない。上の表の run では、実際の時間の約 0.8〜0.9 倍だった。段落が 750 字くらいのテキストでは、片の数をもとにするので短く出る: どちらのモデルでも、実際の約 0.4〜0.7 倍だった。片の少ない run では、この行は出ずに終わる。`--quiet`、MCP の `rebuild_index`、進捗の callback を渡した library の呼び出しでは、どの行も出ない。
+**run が出す行。** `groove index` は文書を処理する前に、読み直す形式ごとに 1 行を出す: `.txt` は `Re-reading N unchanged .txt document(s) once: ... (at least about P pieces in M document(s))`、`.md` も同じ形。片の数は、文に `at least` とあっても目安として読むこと。保存済みの長さから見積もった数で、段落の長さが片の半分を少し超える (750 字くらい) テキストでは実際の片が 2 倍くらいになることがあり、1,500 字を少し超えただけのファイルは 1 片多く数えることがある。最初の何回かの batch を embed した後に、時間の行がもう 1 つ出る。例: `Re-embedding about 1440 pieces: estimated 22 min at the current rate`。これは読み直し全体の時間で、もう済んだ片も含む。残り時間ではない。上の表の run では、実際の時間の約 0.8〜0.9 倍だった。段落が 750 字くらいのテキストでは、もとにする片の数が少なすぎるので短く出る: 実際の時間の、BGE-small で約 0.7 倍、BGE-M3 で約 0.4〜0.6 倍だった。片の少ない run では、この行は出ずに終わる。`--quiet`、MCP の `rebuild_index`、進捗の callback を渡した library の呼び出しでは、どの行も出ない。
 
 **OpenAI 互換 endpoint での費用。** 片はすべて endpoint に送られる。1,500 字を超える `.txt` は、これまで `max_input_chars` で切った入力 1 つだったが、片の数だけの入力になる。そのため run が送る request が増え、課金のある endpoint では課金される token も増える。1 つの request は 1 ファイルの片を 64 まで運ぶので、run の前に次の 2 つを確かめる:
 
