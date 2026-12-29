@@ -186,16 +186,18 @@ pieces than a file may have?
   file cost one. Only a Markdown file that already had more sections costs more.
 - **An OpenAI-compatible endpoint is sent one input per piece**, where a `.txt`
   file was one input. If the endpoint bills, it bills all of them.
-- **Time with BGE-M3**, the `Done in` of `groove index --force` on 2026-11-22, on
-  the CPU of one Windows machine. The splitter did not exist yet: groove 1.24.3
-  indexed the pieces of a prototype as sections of a Markdown file, and the
-  prototype did not double the width. Another model, machine or endpoint can change
-  the time by an order of magnitude.
-  - One piece: 0.88 s (295.6 s for 20 English texts of 20,000 characters, 335
-    pieces; loading the model and one short title chunk per text included).
-  - A thousand such texts: about 17,000 pieces, about 4.2 hours (extrapolated).
-  - One English text of 50 MiB: 439.8 s for 257 chunks. With the doubling a 50 MiB
-    ASCII text is 137 pieces and should take less (estimated).
+- **Time of the first run**, measured on 2026-12-29 on the CPU of one Windows
+  machine: the `Done in` of the run that re-reads what groove 1.24.4 had indexed,
+  less that of the run after it, which has nothing to do. The texts are English.
+  Another model, machine or endpoint can change the time by an order of magnitude.
+  - One piece of up to 1,500 characters: 0.07 s with BGE-small, the default model
+    (227.5 s for 200 texts of 20,000 characters, 3,339 pieces), and 0.95 s with
+    BGE-M3 (633.6 s for 40 of them, 666 pieces).
+  - A thousand such texts: about 17,000 pieces, about 19 minutes with BGE-small and
+    about 4.4 hours with BGE-M3 (extrapolated).
+  - One text of 50 MiB: 137 pieces, 35 s with BGE-small and 262 s with BGE-M3. Each
+    of these wide pieces takes longer, 1.9 s with BGE-M3, because it fills the 512
+    tokens the model reads.
 - **A vector covers a whole piece of 1,500 characters in English, but not always in
   Japanese.** The built-in models read 512 tokens. An English piece of that length
   is about 350 to 400; a Japanese one is about 1,500 with BGE-small and can be over

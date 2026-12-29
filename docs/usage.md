@@ -187,15 +187,17 @@ If the run is interrupted, run it again: documents it had finished are not embed
 
 MCP `rebuild_index` does the same re-read, but it prints no notice and searches wait until it is done, so use the command line for step 2.
 
-**Time.** Embedding with BGE-M3, on the machine this was measured on (Windows, CPU only):
+**Time.** Embedding English text, on the machine this was measured on (2026-12-29, Windows, CPU only):
 
-- one piece: about 0.9 s
-- 1,000 `.txt` files of 20,000 characters each: about 4 hours (extrapolated)
-- one `.txt` of 50 MiB: about 7 minutes
+| | BGE-small (the default model) | BGE-M3 |
+|---|---|---|
+| one piece of up to 1,500 characters | about 0.07 s | about 0.95 s |
+| 1,000 `.txt` files of 20,000 characters each (extrapolated) | about 19 minutes | about 4.4 hours |
+| one `.txt` of 50 MiB | about 35 s | about 4 and a half minutes |
 
-The time per piece varies by an order of magnitude with the model, the machine and the endpoint. Reading and parsing every unchanged `.txt` and `.md` file comes on top, and so do chunks that change for another reason.
+The time per piece varies by an order of magnitude with the model, the machine and the endpoint. Reading and parsing every unchanged `.txt` and `.md` file comes on top (for `.md`, up to about 15 s for 10,000 files, extrapolated), and so do chunks that change for another reason.
 
-**What the run prints.** Before it processes the documents, `groove index` prints one line for each format it re-reads: `Re-reading N unchanged .txt document(s) once: ... (at least about P pieces in M document(s))`, and one of the same form for `.md`. Take the number of pieces as a rough guide in spite of the words `at least`. It is worked out from the stored lengths: a text whose paragraphs are a little over half a piece long (about 750 characters) can make about twice as many pieces, and a file just over 1,500 characters may be counted one piece too high. Once the first few batches are embedded, one more line gives a time, for example `Re-embedding about 1440 pieces: estimated 22 min at the current rate`. It covers the whole re-read, the pieces already done included; it is not the time left. A run with few pieces ends without this line. Under `--quiet`, in MCP `rebuild_index`, and for a library caller with a progress callback, none of these lines appear.
+**What the run prints.** Before it processes the documents, `groove index` prints one line for each format it re-reads: `Re-reading N unchanged .txt document(s) once: ... (at least about P pieces in M document(s))`, and one of the same form for `.md`. Take the number of pieces as a rough guide in spite of the words `at least`. It is worked out from the stored lengths: a text whose paragraphs are a little over half a piece long (about 750 characters) can make about twice as many pieces, and a file just over 1,500 characters may be counted one piece too high. Once the first few batches are embedded, one more line gives a time, for example `Re-embedding about 1440 pieces: estimated 22 min at the current rate`. It covers the whole re-read, the pieces already done included; it is not the time left. In the runs behind the table above it was about 0.8 to 0.9 times the real time. For text with paragraphs of about 750 characters it is too short, because it goes by the number of pieces: about 0.4 to 0.7 times the real time, with either model. A run with few pieces ends without this line. Under `--quiet`, in MCP `rebuild_index`, and for a library caller with a progress callback, none of these lines appear.
 
 **Cost with an OpenAI-compatible endpoint.** Every piece is sent to the endpoint. A `.txt` file over 1,500 characters used to be one input, cut to `max_input_chars`; now it is one input per piece. The run therefore sends more requests, and a paid endpoint charges for more tokens. One request carries up to 64 pieces of a file, so check two things before the run:
 

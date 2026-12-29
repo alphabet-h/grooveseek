@@ -21,7 +21,8 @@ reranker = "bge-v2-m3"
 # 約 1.6 秒 (測った機械での値)、短い候補ならずっと短い。search が採点する候補は `limit * 5` と 50 の
 # 大きい方。モデルが 1 度に採点するのは 16 件までで、これがメモリの山を縛る。
 # 巨大な .txt があると候補はその片 (それぞれ最大 512 token) になる。50 MiB の .txt
-# に対する既定の limit の検索は、同じ機械で約 95 秒かかった。
+# 3 本に対する検索は、同じ機械で、既定の limit なら約 110 秒、`--limit 1000` なら
+# 約 17 分かかり、後者は 4.4 GB のメモリを確保 (commit) した。
 rerank_by_default = true
 fastembed_cache_dir = "/home/you/.cache/huggingface/hub"
 
