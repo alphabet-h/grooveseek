@@ -320,4 +320,20 @@ mod tests {
         let doc = TxtParser.parse(&" ".repeat(2000), "notes/hello.txt", &[]);
         assert!(doc.chunks.is_empty());
     }
+
+    #[test]
+    fn a_txt_too_long_for_512_chunks_is_cut_into_wider_ones() {
+        // Pieces of 6000 characters. At 1500 there would be 667 of them.
+        let doc = TxtParser.parse(&"a".repeat(1_000_000), "notes/hello.txt", &[]);
+        assert_eq!(doc.chunks.len(), 167);
+    }
+
+    #[test]
+    #[ignore = "one line of 50 MiB; no model, but several copies of it in memory"]
+    fn a_50_mib_line_yields_at_most_512_chunks() {
+        let doc = TxtParser.parse(&"a".repeat(52_428_800), "notes/hello.txt", &[]);
+        assert_eq!(doc.chunks.len(), 137); // budget 384,000
+        let kept: usize = doc.chunks.iter().map(|c| c.content.chars().count()).sum();
+        assert_eq!(kept, 52_428_800);
+    }
 }

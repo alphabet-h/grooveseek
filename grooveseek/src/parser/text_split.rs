@@ -280,7 +280,9 @@ fn absorb_thin(text: &str, pieces: Vec<Range<usize>>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::peak_alloc_during;
     use proptest::prelude::*;
+    use std::time::{Duration, Instant};
 
     /// The number of characters in each piece.
     fn sizes(text: &str, budget: usize) -> Vec<usize> {
@@ -496,6 +498,47 @@ mod tests {
         assert_eq!(old[..old.len() - 1], new[..old.len() - 1]);
     }
 
+    /// Splits one paragraph of `lines` one-letter lines at the budget of a file that size.
+    /// Returns the pieces, the most memory the splitter held and the time it took.
+    ///
+    /// No text of its size has more atoms, so none is worse for a splitter that collects them,
+    /// or that counts the open piece again at each one.
+    fn split_short_lines(lines: usize) -> (Vec<Range<usize>>, usize, Duration) {
+        let text = "a\n".repeat(lines);
+        let budget = budget(text.len(), 1);
+        assert_eq!(
+            Atoms::new(&text, budget).count(),
+            lines,
+            "premise: every line is an atom"
+        );
+        let start = Instant::now();
+        let (pieces, peak) = peak_alloc_during(|| split_text(&text, budget));
+        let took = start.elapsed();
+        let letters: usize = pieces
+            .iter()
+            .map(|r| text[r.clone()].matches('a').count())
+            .sum();
+        assert_eq!(letters, lines, "a letter is in no piece");
+        (pieces, peak, took)
+    }
+
+    #[test]
+    fn short_lines_are_split_without_collecting_the_atoms() {
+        let (pieces, peak, _) = split_short_lines(1 << 20); // 2 MiB, budget 12,000
+        assert_eq!(pieces.len(), 175);
+        assert!(peak <= 1 << 20, "{peak}");
+    }
+
+    #[test]
+    #[ignore = "50 MiB of one-character lines; no model, minutes if the splitter recounts"]
+    fn a_50_mib_text_of_short_lines_is_split_in_linear_time() {
+        let (pieces, peak, took) = split_short_lines(26_214_400); // budget 384,000
+        assert_eq!(pieces.len(), 137);
+        assert!(peak <= 1 << 20, "{peak}");
+        assert!(took < Duration::from_secs(120), "{took:?}");
+        println!("split 50 MiB of short lines in {took:?}, peak {peak} bytes");
+    }
+
     /// Texts put together from parts: words, a line search hides on its own, boilerplate with
     /// up to 90 full stops after it, runs of blanks, runs of one character, runs of short lines,
     /// and blank lines. A run repeats its unit up to `longest` times.
@@ -563,8 +606,6 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
-
         /// At budgets small enough that every way of cutting is reached: nothing but blanks is
         /// lost, the pieces are in order and apart, and there are few enough of them for
         /// [`text_budget_for_at_most`] to hold a bound. The steps in between are looked at too,
