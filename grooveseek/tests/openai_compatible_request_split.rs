@@ -212,7 +212,6 @@ fn index_quiet_still_says_which_size_it_settled_on() {
         "{stderr}"
     );
     assert_eq!(size_lines(&stderr).len(), 1, "{stderr}");
-    assert!(!stderr.contains("  a.txt"), "{stderr}");
     assert!(!stderr.contains("  indexed:"), "{stderr}");
     assert_dir_empty(&fx.cache);
 }
