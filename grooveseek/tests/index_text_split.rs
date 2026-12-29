@@ -5,8 +5,8 @@
 //! Each test but the `#[ignore]` one at the end drives a knowledge base against the mock endpoint
 //! of [`crate::common::embed_cli`], so nothing downloads a model. An index an older version wrote
 //! is made by indexing with this one and then writing each document back as the single chunk that
-//! version made of it. The small helpers that read the index are repeated from
-//! `tests/index_pptx_table_policy.rs`, where they are private.
+//! version made of it. The small helpers that read the index are repeated from the tests of the
+//! `.pptx` table policy, where they are private.
 
 mod common;
 

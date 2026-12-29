@@ -1,6 +1,7 @@
 //! Markdown (`.md`) parser. Moved from the old `src/markdown.rs` and adapted
-//! to the `Parser` trait. Behaviour is identical to legacy, except that text too long for one
-//! chunk is cut into several ([`crate::parser::markdown::MD_SECTION_SPLIT_CHARS`]).
+//! to the [`crate::parser::Parser`] trait. Behaviour is identical to legacy, except that text too
+//! long for one chunk is cut into several
+//! ([`crate::parser::markdown::MD_SECTION_SPLIT_CHARS`]).
 
 use std::collections::BTreeMap;
 use std::fmt;

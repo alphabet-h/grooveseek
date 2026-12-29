@@ -7,7 +7,7 @@
 //! neighbour. All a cut drops is the blanks around it.
 //!
 //! Lengths are characters (Unicode scalar values), and a blank is whatever
-//! [`char::is_whitespace`] says, the ideographic space and `\r` included.
+//! `char::is_whitespace` says, the ideographic space and `\r` included.
 //!
 //! The work is linear in the text: each position carries its character count along, so packing
 //! never counts a range again. The memory follows the number of pieces: what the text is cut
@@ -383,9 +383,9 @@ mod tests {
 
     /// What a cut at a fixed width costs: a word it falls in is whole in no piece, so full-text
     /// search, which looks within one piece, misses that one occurrence. This records the price
-    /// and does not ask for it: a better cut makes this fail on purpose. Then `docs/behavior.md`,
-    /// which tells the reader about such words, changes with it, and a new ADR takes over from
-    /// ADR-0033, which records the cost.
+    /// and does not ask for it: a better cut makes this fail on purpose. Then the documentation,
+    /// which tells the reader about such words, changes with it, and a new ADR takes over from the
+    /// one that records the cost.
     #[test]
     fn a_word_that_a_fixed_width_cut_falls_in_is_whole_in_no_piece() {
         // 1495 + 9 + 1000 characters: the first window ends after "embed".

@@ -202,7 +202,7 @@ mod tests {
         assert!(peak >= 1 << 20, "{peak}");
     }
 
-    /// A vector grows through `realloc`, not `alloc`.
+    /// A vector grows by resizing the block it has, not by asking for a new one.
     #[test]
     fn peak_alloc_sees_a_vec_grow() {
         let ((), peak) = peak_alloc_during(|| {
