@@ -47,6 +47,11 @@ take `--release` (or another `--profile`), give the build the same flag
 from that profile's directory only. CI runs plain `cargo test`, so it is not
 affected.
 
+**Dev builds carry line tables, not full debug info.** Backtraces are
+unaffected for this workspace's crates, but a debugger does not show variables.
+To see them, set `CARGO_PROFILE_DEV_DEBUG=full` for that build. The reasons are
+next to `[profile.dev]` in the root `Cargo.toml`.
+
 To reproduce what CI runs, all of these have to pass — `cargo clippy --all-targets` alone is **not** what CI checks, so it can be clean locally while CI fails. `grooveseek/tests/docs_commands_pinned.rs` compares this block with the `run:` steps of `.github/workflows/ci.yml` -- the same commands, in each job's order, with the order between jobs free -- so a command added to one and not the other fails the suite:
 
 <!-- groove-pin: ci-command-block -->

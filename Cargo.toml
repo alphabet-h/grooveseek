@@ -117,6 +117,23 @@ redundant_explicit_links = "deny"
 # Cargo already passes this same allow to the bin target on its own.
 private_intra_doc_links = "allow"
 
+# Less debug info in dev and test builds (`test` inherits `dev`), to keep
+# `target/debug` small: every integration test links its own executable and
+# carries its own copy. Line tables are what a failing test needs -- a backtrace
+# still names our functions with file and line. What goes is variables in a
+# debugger; `CARGO_PROFILE_DEV_DEBUG=full` brings them back for these crates.
+#
+# Not `false` for our own crates: on Windows a backtrace then names an unrelated
+# public symbol instead of the private function that panicked (rustc 1.100.0),
+# which misleads more than no name would. Dependencies do take `false`. Their
+# private frames can be misnamed that way, but the panic message gives the file
+# and line whatever the setting.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # The profile that 'dist' will build with (moved from grooveseek/Cargo.toml during
 # feature-44 PR-1 workspace split; profiles must live at the workspace root).
 [profile.dist]
