@@ -32,8 +32,8 @@ pieces than a file may have?
 - The number of chunks per file has a bound. Each chunk is embedded, and an index
   run holds the embedder and the database until it ends
   ([ADR-0014](0014-bound-the-chunker-by-the-shape-of-its-input.md)).
-- The same file gives the same chunks on any machine and with any model
-  (ADR-0017).
+- The same file gives the same chunks on any machine (ADR-0017), and with any
+  model.
 - One ordinary run catches an existing index up
   ([ADR-0028](0028-reread-unchanged-docx-once-per-index.md),
   [ADR-0029](0029-reread-unchanged-documents-once-per-format.md)).
@@ -47,9 +47,9 @@ pieces than a file may have?
    every code index at risk. (c) A step after parsing that cuts a long chunk of
    any format. It would have to move the table rows recorded for `.docx` and
    `.pptx` chunks ([ADR-0030](0030-mark-table-rows-per-chunk.md)) and change
-   those formats' policy keys, and once the parser has merged short Markdown
-   sections it can no longer tell whether the file had headings. **(a) taken**;
-   from (b) it borrows the arithmetic of the bound, not the code.
+   those formats' policy keys, and a step after the merge of short Markdown
+   sections cannot tell whether the file had headings. **(a) taken**; from (b) it
+   borrows the arithmetic of the bound, not the code.
 2. **What length is counted in.** Bytes: a CJK character is three of them, so one
    limit would hold a third as much Japanese as English. Tokens: the same file
    would be cut differently for each model. Non-blank characters, as for code:
@@ -66,7 +66,7 @@ pieces than a file may have?
    | 92, this repository's `docs/` | 782 | 199 (67) | 11 (10) | 5 (5) | 4 (4) | 67,856 |
    | 280, a private set of notes | 2,901 | 386 (167) | 7 (4) | 3 (1) | 2 (1) | 49,469 |
 
-   <!-- via: a script over `git show bbed6dc:docs/*.md`: the text between lines that start with "## " or "### ", trimmed, in code points; the same script over the notes -->
+   <!-- via: a script over every `.md` under `docs/` at `bbed6dc`, subdirectories included (`git show bbed6dc:<path>`): the text between lines that start with "## " or "### ", trimmed, in code points; the same script over the notes -->
    At 1,500, 234 of these 372 files would be cut anew and embedded again; at
    16,384, six. **16,384 taken.** It was picked from this table as a number that
    leaves ordinary files alone; nothing else singles it out.
@@ -115,15 +115,19 @@ pieces than a file may have?
   | A Markdown file without `##` / `###` headings, with or without an h1 | 1,500 | 1,500 |
   | A section of any other Markdown file | 16,384 | 1,500 |
 
+  1,500 is the upper end of the 800 to 1,500 characters that had been planned for a
+  chunk of a `.txt` file, a range the project owner kept. It was not measured
+  against other lengths.
+
 - **The merge of short sections comes first.** A Markdown section of under 50
   bytes still joins the one before it, and only the result is cut. Each piece has
   the heading, the level and the context of its section.
 - **The bound is 512 chunks per file**, the number code has. Let `W` be the
   characters in the texts to cut and `H` the chunks the file has before the cut,
   those texts included. A piece ends only where the next paragraph, line or
-  fixed-width part does not fit, so two neighbours are together longer than the
-  width, and the file gets fewer than `H + 2 * W / width` chunks. The width is
-  therefore the smallest `1500 * 2^k` that is at least
+  fixed-width part does not fit, so two neighbours, with the blanks between them,
+  are longer than the width, and the file gets fewer than `H + 2 * W / width`
+  chunks. The width is therefore the smallest `1500 * 2^k` that is at least
   `max(1500, ceil(2 * W / (512 - H)))`. For a `.txt` file `H` is 1, and the pieces
   are wider than 1,500 once the file is over 383,250 characters.
 - **What stays whole at any length.** No width is enough when `H` is 512 or more,
@@ -131,17 +135,21 @@ pieces than a file may have?
   had. Nor is a section whose heading is over 200 characters.
 - **A piece the quality filter would hide joins the piece before it**, or the one
   after it at the start of the text. The filter's own score and default threshold
-  decide. Such a piece is longer than the width by what it took in.
+  decide. The joined piece can be longer than the width, by at most what it took in
+  and the blanks between.
 - **Pieces carry no line range.** `start_line` and `end_line` mark a hit from
   source code, and still do.
 - **Two policy keys** join the predicate of ADR-0029, written after the `.pptx`
   keys: `txt_chunk_policy` (`paragraphs-1500-widen-pow2`), then `md_chunk_policy`
-  (`split-sections-over-16384-pieces-1500-widen-pow2`). The values hold the limits,
-  and tests tie them to the constants. Markdown is the first format with such a
-  pass that has a frontmatter, so its re-read also does the frontmatter check and
-  records the newly declared fields
-  ([ADR-0020](0020-let-the-index-hold-what-the-schema-declares.md)) that the same
-  run owes the file.
+  (`split-sections-over-16384-pieces-1500-widen-pow2`). The values hold 1,500 and
+  16,384, and tests tie them to the constants. The bound of 512, the 200-character
+  heading limit and the quality threshold decide the cuts too but are not in the
+  values, so a change to one of them needs new values as well.
+- **The Markdown re-read also does the run's other one-time checks.** Markdown is
+  the first format with such a pass that has a frontmatter. The pass reads a file
+  once, so that read also does the frontmatter check and records the newly declared
+  fields ([ADR-0020](0020-let-the-index-hold-what-the-schema-declares.md)) that the
+  same run owes the file.
 - **The keys stay per format**, although ADR-0029 and ADR-0030 say to revisit that
   when a third format needs a catch-up. A column on each row would need a schema
   change and every write path to fill it. With keys the predicate is unchanged, and
@@ -152,7 +160,8 @@ pieces than a file may have?
   it is a `.txt` or a Markdown row: the mark of ADR-0029 would replace the hash that
   writer stored. The run then does not record that format's key, and the next run
   makes the pass again. A `.docx` or `.pptx` row is still marked and its key
-  recorded.
+  recorded. A run with `--force` records the keys of all four formats whatever was
+  kept, so it marks a kept row of any format.
 - **The parent retriever sizes a document before reading it.** Expansion to the
   whole document first adds up the chunk lengths in SQL, and uses the adjacent
   chunks if the sum is over `max_expanded_tokens`. Otherwise a hit on one short
@@ -165,23 +174,30 @@ pieces than a file may have?
   pieces of the Markdown texts over their limit; the other sections of such a file
   keep their vectors. It also rewrites a Markdown file whose chunks differ from
   what the parser makes today for another reason, such as an `exclude_headings`
-  changed without `--force`. With an OpenAI-compatible endpoint every piece is one
-  more input sent and billed.
-- **Search is down while it runs.** Stop every running `groove serve`, let
+  changed without `--force`.
+- **The server is down while it runs.** Stop every running `groove serve`, let
   `groove index` finish, then start the new version. Restarting the daemon first,
   as ADR-0029 has it, would leave the pass to that daemon's `rebuild_index`, and the
   server answers nothing until it is done (ADR-0014).
 - **One file costs up to 512 embeddings**, as a source file does, where a `.txt`
   file cost one. Only a Markdown file that already had more sections costs more.
+- **An OpenAI-compatible endpoint is sent one input per piece**, where a `.txt`
+  file was one input. If the endpoint bills, it bills all of them.
 - **Time with BGE-M3**, the `Done in` of `groove index --force` on 2026-11-22, on
-  the CPU of one Windows machine: 0.88 s per piece (295.6 s for 20 English texts of
-  20,000 characters, 335 pieces; loading the model and one short title chunk per
-  text included). A thousand such texts are about 17,000 pieces and would take about
-  4.2 hours (extrapolated). A 50 MiB English text took 439.8 s for 257 chunks. The
-  splitter did not exist yet: groove 1.24.3 indexed the pieces of a prototype as
-  sections of a Markdown file, and the prototype did not double the width. With the
-  doubling a 50 MiB ASCII text is 137 pieces and should take less (estimated).
-  Another model, machine or endpoint can change the time by an order of magnitude.
+  the CPU of one Windows machine. The splitter did not exist yet: groove 1.24.3
+  indexed the pieces of a prototype as sections of a Markdown file, and the
+  prototype did not double the width. Another model, machine or endpoint can change
+  the time by an order of magnitude.
+  - One piece: 0.88 s (295.6 s for 20 English texts of 20,000 characters, 335
+    pieces; loading the model and one short title chunk per text included).
+  - A thousand such texts: about 17,000 pieces, about 4.2 hours (extrapolated).
+  - One English text of 50 MiB: 439.8 s for 257 chunks. With the doubling a 50 MiB
+    ASCII text is 137 pieces and should take less (estimated).
+- **A vector covers a whole piece of 1,500 characters in English, but not always in
+  Japanese.** The built-in models read 512 tokens. An English piece of that length
+  is about 350 to 400; a Japanese one is about 1,500 with BGE-small and can be over
+  512 with BGE-M3 (all estimated). The part past the 512 is reached by full-text
+  search only. The limit does not change with the language.
 - **Past 512 chunks the vectors cover less.** The pieces of a 50 MiB ASCII text are
   384,000 characters long, and the 512 tokens a vector sees are about 0.5% of that
   in English (estimated). Full-text search reaches all of it.

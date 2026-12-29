@@ -26,9 +26,9 @@ ADR-0012 がコードについて決めたことはそのまま残る。
   ナレッジベースを再 embedding しないため。
 - 本文を失わない。短すぎて quality filter が既定の検索から隠す片に入ってしまうことも、失うことに
   含める。
-- 1 ファイルの chunk 数に上限がある。chunk は 1 つずつ embedding され、索引の run は終わるまで
+- 1 ファイルの chunk 数に上限がある。chunk はどれも embedding され、索引の run は終わるまで
   embedder と DB を握る ([ADR-0014](0014-bound-the-chunker-by-the-shape-of-its-input.ja.md))。
-- 同じファイルは、どのマシンでもどのモデルでも同じ chunk になる (ADR-0017)。
+- 同じファイルは、どのマシンでも (ADR-0017)、またどのモデルでも、同じ chunk になる。
 - 既存の索引は普通の run 1 回で追いつく
   ([ADR-0028](0028-reread-unchanged-docx-once-per-index.ja.md)、
   [ADR-0029](0029-reread-unchanged-documents-once-per-format.ja.md))。
@@ -40,7 +40,7 @@ ADR-0012 がコードについて決めたことはそのまま残る。
    切らないので、改行の無いテキストは分かれないまま残る。変えればコードの索引すべての chunk に
    影響し得る。(c) parse の後に、形式を問わず長い chunk を切る。`.docx` / `.pptx` の chunk に
    記録した表の行の位置 ([ADR-0030](0030-mark-table-rows-per-chunk.ja.md)) をずらし、その形式の
-   policy key も変えることになる。それに、parser が短い Markdown の節をまとめた後では、
+   policy key も変えることになる。それに、短い Markdown の節をまとめた後の処理からは、
    ファイルに見出しがあったかどうかが分からない。**(a) を採用。** (b) から借りるのは上限の算術で、
    コードではない。
 2. **長さを何で数えるか。** byte: CJK の 1 文字は 3 byte なので、同じ上限に入る日本語は英語の
@@ -56,7 +56,7 @@ ADR-0012 がコードについて決めたことはそのまま残る。
    | 92 本 (このリポジトリの `docs/`) | 782 | 199 (67) | 11 (10) | 5 (5) | 4 (4) | 67,856 |
    | 280 本 (非公開のノート) | 2,901 | 386 (167) | 7 (4) | 3 (1) | 2 (1) | 49,469 |
 
-   <!-- via: a script over `git show bbed6dc:docs/*.md`: the text between lines that start with "## " or "### ", trimmed, in code points; the same script over the notes -->
+   <!-- via: a script over every `.md` under `docs/` at `bbed6dc`, subdirectories included (`git show bbed6dc:<path>`): the text between lines that start with "## " or "### ", trimmed, in code points; the same script over the notes -->
    1,500 なら、この 372 本のうち 234 本が切り直されて再 embedding になる。16,384 なら 6 本。
    **16,384 を採用。** 普通のファイルを動かさない値としてこの表から選んだもので、ほかに
    この数を指す根拠は無い。
@@ -95,25 +95,33 @@ ADR-0012 がコードについて決めたことはそのまま残る。
   | `##` / `###` の見出しが無い Markdown (h1 の有無を問わない) | 1,500 | 1,500 |
   | それ以外の Markdown の節 | 16,384 | 1,500 |
 
+  1,500 は、`.txt` の chunk の長さとして前から予定していた 800〜1,500 字の上の端で、この範囲の
+  ままにすることはプロジェクトオーナーが決めた。ほかの長さと測り比べた値ではない。
+
 - **短い節をまとめるのが先。** 50 byte 未満の Markdown の節は今までどおり前の節に付き、その結果
   だけを切る。片はどれも、元の節の見出し・level・context を持つ。
 - **上限は 1 ファイル 512 chunk** で、コードと同じ数。切るテキストの文字数の和を `W`、切る前の
   ファイルの chunk 数 (切るテキストも含む) を `H` とする。片を閉じるのは次の段落・行・固定幅の
-  部分が入らない時だけなので、隣り合う 2 片の合計は幅を超え、ファイルの chunk は
+  部分が入らない時だけなので、隣り合う 2 片は間の空白を含めると幅を超え、ファイルの chunk は
   `H + 2 * W / width` より少ない。そこで幅は、`max(1500, ceil(2 * W / (512 - H)))` 以上で最小の
   `1500 * 2^k` にする。`.txt` の `H` は 1 で、383,250 字を超えると片の幅が 1,500 より広くなる。
 - **長さによらず分けないもの。** `H` が 512 以上ならどの幅でも足りないので、節がそれだけある
   Markdown は切らず、これまでの chunk のままにする。見出しが 200 字を超える節も切らない。
 - **quality filter が隠す片は前の片に付ける**。テキストの先頭なら後ろの片に付ける。判定には filter
-  自身の score と既定の閾値を使う。付けた片は、取り込んだ分だけ幅より長くなる。
+  自身の score と既定の閾値を使う。付けた後の片は幅を超えることがあるが、超える長さは多くても
+  取り込んだ片とその間の空白まで。
 - **片に行の範囲は付けない。** `start_line` / `end_line` は、これからもソースコードの hit の印で
   ある。
 - **policy key を 2 本**、ADR-0029 の述語に足し、`.pptx` の key の後に書く。先に `txt_chunk_policy`
   (`paragraphs-1500-widen-pow2`)、次に `md_chunk_policy`
-  (`split-sections-over-16384-pieces-1500-widen-pow2`)。値は上の長さの数を持ち、test が定数との
-  一致を縛る。Markdown はこの種の pass を持つ形式で初めて frontmatter を持つので、読み直しは
-  同じ run がそのファイルに行うはずの frontmatter の点検と、新しく宣言された field
-  ([ADR-0020](0020-let-the-index-hold-what-the-schema-declares.ja.md)) の記録も行う。
+  (`split-sections-over-16384-pieces-1500-widen-pow2`)。値は 1,500 と 16,384 を持ち、test が定数との
+  一致を縛る。上限の 512、見出しの 200 字、quality の閾値も切り方を決めるが、値には入っていない。
+  このどれかを変える時は、値も変える必要がある。
+- **Markdown の読み直しは、その run のほかの 1 回限りの点検も行う。** Markdown は、この種の pass を
+  持つ形式で初めて frontmatter を持つ。pass がファイルを読むのは 1 回なので、同じ run がその
+  ファイルに行うはずの frontmatter の点検と、新しく宣言された field
+  ([ADR-0020](0020-let-the-index-hold-what-the-schema-declares.ja.md)) の記録も、この読み直しで
+  済ませる。
 - **key は形式ごとのまま。** ADR-0029 と ADR-0030 は、3 つ目の形式に追いつきが要る時に見直すと
   している。行ごとの列には schema の変更と、それを埋める全部の書き込み経路が要る。key なら述語は
   変わらず、run が形式ごとに loop で聞くので、次の形式が足すのは key と pass と告知で済む。
@@ -121,7 +129,8 @@ ADR-0012 がコードについて決めたことはそのまま残る。
   ([ADR-0031](0031-one-writer-per-index-by-an-os-lock.ja.md)) は、`.txt` と Markdown では触らずに
   残す。ADR-0029 の印を付けると、その書き手が保存した hash を置き換えてしまうため。その run は
   その形式の key を記録せず、次の run がもう一度 pass を回す。`.docx` と `.pptx` の行には今までどおり
-  印を付け、key も記録する。
+  印を付け、key も記録する。`--force` の run は、何を残したかによらず 4 つの形式の key を記録するので、
+  どの形式の行を残しても印を付ける。
 - **parent retriever は、文書を読む前に大きさを量る。** 文書全体への展開は、先に chunk の長さを
   SQL で足し、`max_expanded_tokens` を超えれば隣の chunk への展開に切り替える。そうしないと、短い
   片が 1 つ当たるだけで大きなテキストを全部読む。読んだ後の判定は残す。その間にファイルが索引
@@ -132,19 +141,26 @@ ADR-0012 がコードについて決めたことはそのまま残る。
 - **最初の run は 1,500 字を超える `.txt` をすべて embedding し直す**。Markdown では上限を超えた
   テキストの片だけで、同じファイルのほかの節は vector を引き継ぐ。`--force` なしで
   `exclude_headings` を変えたなど、別の理由で今の parser と chunk が食い違う Markdown もこの時に
-  書き直す。OpenAI 互換の endpoint では、片の数だけ送る入力と課金が増える。
-- **その間、検索は止まる。** 動いている `groove serve` をすべて止め、`groove index` が終わるのを
+  書き直す。
+- **その間、server は止まる。** 動いている `groove serve` をすべて止め、`groove index` が終わるのを
   待ってから、新しい版を起動する。ADR-0029 のように daemon を先に再起動すると、pass はその daemon の
   `rebuild_index` で走り、server は終わるまで何にも答えない (ADR-0014)。
 - **1 ファイルの embedding は最大 512 回**で、ソースのファイルと同じ。`.txt` はこれまで 1 回だった。
   これを超えるのは、節が既にそれより多い Markdown だけ。
+- **OpenAI 互換の endpoint には、片 1 つにつき 1 つの入力を送る。** `.txt` はこれまでファイルごとに
+  1 つだった。課金のある endpoint では、その全部に課金される。
 - **BGE-M3 の時間**。2026-11-22 に、Windows の機械 1 台の CPU で打った `groove index --force` の
-  `Done in` の値: 1 片 0.88 秒 (2 万字の英文 20 本、335 片で 295.6 秒。モデルの読み込みと、1 本に
-  1 つの短い題の chunk を含む)。同じ英文 1,000 本は約 17,000 片で、約 4.2 時間かかる (外挿)。50 MiB の
-  英文は 257 chunk で 439.8 秒。この時点では分割器がまだ無く、試作の片を Markdown の節として
-  groove 1.24.3 に索引させた値で、試作は幅を 2 倍ずつ広げていない。2 倍ずつにすると 50 MiB の ASCII の
-  テキストは 137 片になり、時間は短くなる見込み (推定)。モデル・機械・endpoint が違えば桁で変わり
-  得る。
+  `Done in` の値。この時点では分割器がまだ無く、試作の片を Markdown の節として groove 1.24.3 に
+  索引させた。試作は幅を 2 倍ずつ広げていない。モデル・機械・endpoint が違えば桁で変わり得る。
+  - 1 片: 0.88 秒 (2 万字の英文 20 本、335 片で 295.6 秒。モデルの読み込みと、1 本に 1 つの短い題の
+    chunk を含む)。
+  - 同じ英文 1,000 本: 約 17,000 片で、約 4.2 時間 (外挿)。
+  - 50 MiB の英文 1 本: 257 chunk で 439.8 秒。幅を 2 倍ずつにすると 50 MiB の ASCII のテキストは
+    137 片になり、時間は短くなる見込み (推定)。
+- **1,500 字の片は、英文なら全体が vector に入るが、日本語では入らないことがある。** 内蔵のモデルが
+  読むのは 512 token。この長さの片は、英文で約 350〜400 token、日本語では BGE-small で約 1,500 token、
+  BGE-M3 でも 512 を超え得る (どれも推定)。512 を超えた部分に届くのは全文検索だけになる。上限の
+  値は言語で変えない。
 - **512 chunk を超えると、vector が覆う割合は下がる。** 50 MiB の ASCII のテキストの片は 384,000 字
   で、vector が見る 512 token は英文でその約 0.5% (推定)。全文検索は全体に届く。
 - **片を広げたファイルに印は付かない。** `parse:too-many-chunks` は「ソースのファイルが定義を失った」
