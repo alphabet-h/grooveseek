@@ -188,8 +188,8 @@ login 状態は自分で `/codex:setup` を打って確かめ、無ければ `co
 指摘を直した後も同じ。
 
 前提: plugin `codex@openai-codex` が install 済 (`~/.claude/plugins/installed_plugins.json` に載る)、
-`codex --version` が 0.153.4 以上 (古いと review の既定 model `gpt-5.3-codex` を ChatGPT アカウントが
-400 で拒む)、`codex login` 済 (`/codex:setup` が状態を出す)。
+`codex --version` が 0.153.4 以上 (下の実行形を確かめた版)、`codex login` 済 (`/codex:setup` が状態を出す)、
+`jq` が PATH にある。
 
 ### 実行形
 
@@ -200,21 +200,25 @@ plugin の agent 定義は `task` だけを forward し、`adversarial-review` �
 plugin の更新で壊れる:
 
 ```bash
-S=<scratchpad>
+S=<scratchpad>; rm -f "$S/local-1.out" "$S/local-1.err"
 CODEX_PLUGIN=$(ls -d ~/.claude/plugins/cache/openai-codex/codex/*/ | sort -V | tail -1)
-MODEL=$(codex debug models | jq -r '[.models[] | select(.visibility == "list")] | min_by(.priority).slug // empty'); echo "model=$MODEL"
+MODELS=$(codex debug models | jq -r '[.models[] | select(.visibility == "list")] | sort_by(.priority)[].slug' | tr -d '\r'); echo "models:" $MODELS
+MODEL=${MODELS%%$'\n'*}
 [ -n "$MODEL" ] && node "${CODEX_PLUGIN}scripts/codex-companion.mjs" adversarial-review --wait --base main --model "$MODEL" --cwd <abs repo> "$(cat "$S/local-1-focus.txt")" > "$S/local-1.out" 2> "$S/local-1.err"; echo exit=$?
 ```
 
 - path は `ls | sort -V | tail -1` で解決する。`${CLAUDE_PLUGIN_ROOT}` は plugin 自身の command /
   agent の中でしか定義されず、version の directory を literal で書くと plugin の更新で外れる
-- `--model` は明示し、**名前は直書きせず `codex debug models` から選ぶ** (`list` の中で `priority` が最小のもの)。
+- `--model` は明示し、**名前は直書きせず `codex debug models` の一覧から選ぶ** (`list` を `priority` 順に並べた先頭)。
   使える model は Codex CLI の版で変わり、一覧に無い名前は 400 (`model_not_in_accessible_catalog`) で
   review の前に止まる。直書きの名前は CLI を更新しなくても一覧から消えた (kuriya #1329)
 - `~/.codex/config.toml` の既定に任せない。desktop app と共有の file なので、app の側の新しい model 名が入っていると
   CLI では 400 になる。`~/.codex/models_cache.json` も app と CLI が上書きし合うので、一覧として読まない
-- `model=` が空なら review は打たれず `exit=1` になる。`codex debug models` を単独で打って error を読む
-- `Selected model is at capacity` で落ちたら、`codex debug models` の次の `list` を `--model` に渡して打ち直す。
+- `models:` の後が空なら review は打たれず、`exit=1` で `local-1.*` も出来ない (先頭の `rm` は、この時に前の回の
+  結果を今回のものと読まないため)。block の stderr (`jq: command not found` / `parse error`) を読み、
+  何も無ければ `codex debug models` を単独で打つ
+- 未 login だと、CLI に同梱の一覧が error なしで返る (使えない名前も混ざる)。一覧の名前が 400 なら login を確かめる
+- `Selected model is at capacity` で落ちたら、`models:` の次の名前を `--model` に渡して打ち直す。
   model ごとの記録と runtime の罠は `.dev/knowledge/codex-plugin-review-model-pitfalls.md` (KB の記録。DT には無い)
   (ここに写さない)
 - **focus は Write で file にして `"$(cat file)"` で渡す**。二重引用符の中に直接書くと backtick が
@@ -281,7 +285,7 @@ severity は **`critical` / `high` / `medium` / `low`** の 4 段 (同 file の 
 |---|---|
 | `approve` | sweep を済ませて push |
 | `needs-attention` | **`[critical]` / `[high]` / `[medium]` は push を止める** — 取り込むか、反証できる指摘は **実測つきの反証**を次の focus に書いて再実行 (「一理ある」で従わない — 台帳 category 6 の 23 回目)。**取り込む指摘なら severity を問わず、形が「読んでから書くまでに何かが挟まり得る」ものは「指摘を fix に写す前に、不変条件の書き込み点を表にする」節を通してから取り込む** (`[low]` も同じ — 兄弟の書き込み点を残すと、残り round をそこで使う)。`[low]` だけなら内容を見て即決: **skip なら push してよい、取り込むなら diff が変わるので次の round を打つ** (その round も上限に数える) |
-| exit ≠ 0 / `Verdict` 行が無い | `local-N.err` を読む。model 拒否 (400 / 404) / capacity / runtime の残留を切り分ける。判定材料が無いだけで「指摘なし」ではない |
+| exit ≠ 0 / `Verdict` 行が無い | `models:` が空なら review は打たれていない (「実行形」節)。それ以外は `local-N.err` を読む。model 拒否 (400 / 404) / capacity / runtime の残留を切り分ける。判定材料が無いだけで「指摘なし」ではない |
 
 **上限は push 1 回につき 3 round** — 打った回数で数える (approve で終わる round も、`[low]` を取り込んで
 打ち直した round も 1 つ)。上限の出所は 2026-09-09 の user 判断「ローカルで収束させてから GitHub round」
