@@ -556,8 +556,8 @@ pub(crate) const MD_SECTION_SPLIT_CHARS: usize = 16_384;
 /// once per piece.
 ///
 /// The cap on a context is the same number, but this one is not derived from it: a change to that
-/// cap must not change where files are cut. When this number does change, the value of the
-/// Markdown chunk policy an index records has to change with it. The number is not part of that
+/// cap must not change where files are cut. When this number does change, the value of
+/// [`crate::indexer::MD_CHUNK_POLICY`] has to change with it. The number is not part of that
 /// value, and an index that is not told would keep the old cuts.
 pub(crate) const MD_SPLIT_HEADING_MAX_CHARS: usize = 200;
 
@@ -1387,6 +1387,23 @@ larger body enough enough enough enough enough enough enough.";
         assert_eq!(got, want);
     }
 
+    /// An empty section is merged as its heading line and the blank line after it, and nothing
+    /// takes that blank line off the end of the chunk it went into.
+    #[test]
+    fn a_merged_empty_section_keeps_the_blank_line_after_its_heading() {
+        let full = format!("{}\n\n{}", vec![cjk(1498); 10].join("\n\n"), cjk(1384));
+        let body = format!(
+            "lead: {SMALL}\n\n## 前\n\n{}\n\n## 短\n\nok\n\n## 空\n\n### 節\n\n{full}\n\n## 後\n\n{SMALL}\n",
+            cjk(200)
+        );
+        let chunks = cut(&body);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[1].heading.as_deref(), Some("前"));
+        let content = &chunks[1].content;
+        assert!(content.ends_with("## 空\n\n"), "{content:?}");
+        assert_eq!(chunks[2].content, full);
+    }
+
     #[test]
     fn a_section_over_the_threshold_is_cut_under_its_own_heading() {
         use crate::quality::{
@@ -1497,6 +1514,16 @@ larger body enough enough enough enough enough enough enough.";
         let chunks = cut(&format!("{}## 大\n\n{large}\n", small_sections(511)));
         assert_eq!(chunks.len(), 512);
         assert_eq!(chunks[511].content, large);
+    }
+
+    /// A section whose heading is too long to repeat is never cut, but it is one of the chunks
+    /// the file has: with 511 of them there is no room to cut the last section.
+    #[test]
+    fn sections_with_an_overlong_heading_count_toward_512() {
+        let overlong = format!("## {}\n\n{SMALL}\n\n", "見".repeat(201));
+        let chunks = cut(&format!("{}## 大\n\n{}\n", overlong.repeat(511), big()));
+        assert_eq!(chunks.len(), 512);
+        assert_eq!(chunks[511].content, big());
     }
 
     #[test]

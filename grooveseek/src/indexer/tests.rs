@@ -3979,6 +3979,45 @@ fn a_reparse_of_bytes_that_changed_since_the_scan_is_a_skip() {
     );
 }
 
+/// feature-70: likewise for Markdown. The frontmatter here is broken, so the tag this read owes
+/// the row is not written either: it would be the tag of other bytes than the row's.
+#[test]
+fn a_markdown_reparse_of_bytes_that_changed_since_the_scan_is_a_skip() {
+    let dir = mk_tmp("f70-reparse-race");
+    let (db, registry) = (reparse_db(), docx_registry());
+    let body = "a body long enough to be a chunk of its own, whatever comes after it";
+    let bytes = format!("---\ntitle: [unclosed\n---\n\n## A\n\n{body}\n");
+    let scanned = DiskEntry {
+        hash: "hash-the-scan-saw".to_string(),
+        ..docx_entry(&dir.0, "note.md", bytes.as_bytes())
+    };
+    let row = crate::parser::Chunk {
+        heading: Some("A".to_string()),
+        level: Some(2),
+        content: body.to_string(),
+        ..Default::default()
+    };
+    write_row(&db, "note.md", &scanned.hash, &[row]);
+    let owed = Reindex::ReparseMarkdown {
+        check_frontmatter: true,
+        refresh_fields: true,
+    };
+    let before = db.all_path_ids_hashes().unwrap();
+    assert_eq!(
+        reindex(&db, &registry, &scanned, owed),
+        SingleResult::Skipped {
+            reason: SKIPPED_CHANGED_DURING_READ,
+            frontmatter_unparsed: true
+        }
+    );
+    // The write of a tag stores the hash of the bytes it was read from.
+    assert_eq!(db.all_path_ids_hashes().unwrap(), before);
+    assert_eq!(
+        db.chunk_texts_for_path("note.md").unwrap(),
+        [(Some("A".to_string()), body.to_string())]
+    );
+}
+
 /// #543: a watcher event on a file written in place down to nothing it can embed -- an
 /// empty file, a frontmatter-only stub -- drops the row the earlier text left, so the old
 /// chunks stop answering searches; `--force` leaves no row for such a file either. On macOS
@@ -4713,6 +4752,24 @@ fn the_txt_chunk_policy_names_the_size_it_was_cut_with() {
     assert_eq!(
         MAX_CHUNKS_PER_FILE, 512,
         "raise TXT_CHUNK_POLICY and MD_CHUNK_POLICY together with this bound"
+    );
+}
+
+/// feature-70 (M1): the Markdown key says how long a section may be and how long a piece may be.
+#[test]
+fn the_md_chunk_policy_names_the_sizes_it_was_cut_with() {
+    use crate::parser::markdown::{MD_SECTION_SPLIT_CHARS, MD_SPLIT_HEADING_MAX_CHARS};
+    use crate::parser::text_split::TEXT_PIECE_MAX_CHARS;
+    assert_eq!(
+        MD_CHUNK_POLICY,
+        format!(
+            "split-sections-over-{MD_SECTION_SPLIT_CHARS}-pieces-{TEXT_PIECE_MAX_CHARS}-widen-pow2"
+        )
+    );
+    // Not in the value, but it decides which sections are cut.
+    assert_eq!(
+        MD_SPLIT_HEADING_MAX_CHARS, 200,
+        "raise the value of MD_CHUNK_POLICY together with this bound"
     );
 }
 
@@ -6982,6 +7039,92 @@ fn a_forced_run_marks_a_kept_txt_row_and_records_the_text_policy() {
     assert_eq!(
         db.read_txt_chunk_policy().unwrap().as_deref(),
         Some(TXT_CHUNK_POLICY)
+    );
+}
+
+/// feature-70: a Markdown row the prune kept holds the Markdown key back as a `.txt` row does the
+/// `.txt` key, and nothing else does.
+#[test]
+fn a_kept_markdown_row_holds_the_markdown_policy_back() {
+    for (kept, recorded) in [("g1.md", None), ("g1.txt", Some(MD_CHUNK_POLICY))] {
+        let tmp = mk_tmp("f70-kept-md");
+        let kb = tmp.0.join("kb");
+        std::fs::create_dir_all(&kb).unwrap();
+        write_file(&kb, "x.md", "# x\n\nbody\n");
+        let (db, other) = two_connections(&tmp);
+        // Not a sha256, so no file on disk pairs with it as a rename.
+        write_row(&db, kept, "h-g1", &[]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let progress = progress::ProgressReporter::with_callback(Box::new(move |event| {
+            if is_last_loop_event(&event) && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                other.overwrite_content_hash(&[kept], "changed").unwrap();
+            }
+        }));
+        let registry = Registry::from_enabled(&["md".into(), "txt".into()]).unwrap();
+        let result = prune_run(&db, &kb, &registry, false, progress);
+
+        assert_eq!(result.kept_changed, 1, "{kept}: {result:?}");
+        assert_eq!(
+            id_hash(&db, kept).map(|(_, h)| h).as_deref(),
+            Some("changed"),
+            "{kept} was pruned or marked"
+        );
+        assert_eq!(
+            db.read_md_chunk_policy().unwrap().as_deref(),
+            recorded,
+            "{kept}"
+        );
+
+        let quiet = progress::ProgressReporter::new(progress::ProgressMode::Quiet);
+        prune_run(&db, &kb, &registry, false, quiet);
+        assert_eq!(id_hash(&db, kept), None, "{kept}");
+        assert_eq!(
+            db.read_md_chunk_policy().unwrap().as_deref(),
+            Some(MD_CHUNK_POLICY),
+            "{kept}"
+        );
+    }
+}
+
+/// feature-70: under `--force` a kept Markdown row is marked like any other kept row, and the key
+/// is recorded. The row reaches the snapshot through a trigger, as in the forced tests above.
+#[test]
+fn a_forced_run_marks_a_kept_markdown_row_and_records_the_markdown_policy() {
+    let tmp = mk_tmp("f70-kept-md-force");
+    let kb = tmp.0.join("kb");
+    std::fs::create_dir_all(&kb).unwrap();
+    write_file(&kb, "x.md", "# x\n\nbody\n");
+    let (db, other) = two_connections(&tmp);
+    db.execute_for_test(concat!(
+        "CREATE TRIGGER write_ghost_after_reset AFTER INSERT ON index_meta ",
+        "WHEN NEW.key = 'declared_fields_pass' ",
+        "BEGIN INSERT INTO documents (path, tags, content_hash, last_indexed) ",
+        "VALUES ('ghost.md', '[]', 'h-ghost', '2026-01-01T00:00:00Z'); END;"
+    ))
+    .unwrap();
+    let progress = on_first_scanning(move || {
+        other
+            .execute_for_test("DROP TRIGGER write_ghost_after_reset;")
+            .unwrap();
+        assert_eq!(
+            other
+                .overwrite_content_hash(&["ghost.md"], "changed")
+                .unwrap(),
+            1,
+            "the trigger did not write ghost.md before the snapshot"
+        );
+    });
+    let registry = Registry::from_enabled(&["md".into(), "txt".into()]).unwrap();
+    let result = prune_run(&db, &kb, &registry, true, progress);
+
+    assert_eq!(result.kept_changed, 1, "{result:?}");
+    assert_eq!(
+        id_hash(&db, "ghost.md").map(|(_, h)| h).as_deref(),
+        Some(HASH_AWAITING_REPARSE)
+    );
+    assert_eq!(
+        db.read_md_chunk_policy().unwrap().as_deref(),
+        Some(MD_CHUNK_POLICY)
     );
 }
 

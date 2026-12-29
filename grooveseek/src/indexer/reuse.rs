@@ -150,7 +150,7 @@ pub(super) fn plan_vector_reuse(new_inputs: &[String], stored_inputs: &[String])
 /// A changed file whose new chunks match keeps its embeddings and has only its metadata
 /// rewritten ([`index_single_disk_entry`]).
 ///
-/// (feature-62) The one-time pass (ADR-0029, [`Reindex::Reparse`]) asks the same question of
+/// (feature-62) A one-time pass (ADR-0029, [`Reindex::is_reparse`]) asks the same question of
 /// an unchanged document it re-read: matching chunks mean the row already splits the way the
 /// new rule does (AGENTS.md "One question gets one implementation").
 pub(super) fn stored_chunks_match(
@@ -468,7 +468,7 @@ pub(super) fn rereads_unchanged_docx(
 }
 
 /// (feature-65) Whether the one-time pass of the format whose parser reports `extension`
-/// re-reads `entry` ([`Reindex::Reparse`], ADR-0029): that pass is running (`stale`), the entry
+/// re-reads `entry` ([`Reindex::is_reparse`], ADR-0029): that pass is running (`stale`), the entry
 /// is not already re-read as a rename ([`Reindex::Renamed`], `renamed_new_paths`), and the
 /// index holds a row that
 /// format's parser wrote for it ([`indexed_hash_for`]), whose hash is the scan's.
@@ -558,7 +558,15 @@ pub(super) fn reread_totals(
 /// pieces already. A Markdown document that is one chunk, with neither a heading nor the line of
 /// one ([`crate::db::Database::chunk_sizes_for_path`]), has no sections.
 ///
-/// For the notice only, never to decide a write by. The number is
+/// For the notice only, never to decide a write by. It divides the length by the budget, while the
+/// splitter fills a piece with whole paragraphs, so on ordinary text the number is
+///
+/// - too low where the paragraphs do not fill a piece. Paragraphs of 751 characters go one to a
+///   piece, about twice as many pieces as this says;
+/// - too high where the length is just over a multiple of the budget and what is over it is not a
+///   piece. A `.txt` of 1,500 characters and a newline counts as two pieces and stays one.
+///
+/// Apart from that it is
 ///
 /// - too high for a Markdown file with text before its first heading and nothing after it but
 ///   sections `exclude_headings` leaves out: the index holds no trace of those headings;
@@ -645,6 +653,15 @@ pub(super) fn txt_reread_notice(n: usize, estimate: PieceEstimate) -> String {
     )
 }
 
+/// (feature-70) The line the one-time Markdown pass writes before the document loop, after the
+/// `.txt` one, with what it expects to embed. ASCII only, and it opens the same way.
+pub(super) fn md_reread_notice(n: usize, estimate: PieceEstimate) -> String {
+    let PieceEstimate { pieces, documents } = estimate;
+    format!(
+        "Re-reading {n} unchanged .md document(s) once: sections over {MD_SECTION_SPLIT_CHARS} characters, and bodies over {TEXT_PIECE_MAX_CHARS} characters without a heading, are now split at paragraphs; only documents whose chunks change are re-embedded (at least about {pieces} pieces in {documents} document(s))"
+    )
+}
+
 /// How [`index_single_disk_entry`] treats a file whose content hash the index
 /// already holds.
 ///
@@ -683,11 +700,32 @@ pub(super) enum Reindex {
     /// [`Reindex::Force`], chunks that still match the row's are neither re-embedded nor
     /// written. Chunks that differ are written the ordinary way, and no chunks at all drop the
     /// row, since `--force` would leave none.
+    ///
+    /// For a format with no frontmatter. Matching chunks leave the metadata as it is here, so one
+    /// that has a frontmatter is read as [`Reindex::ReparseMarkdown`].
     Reparse,
+    /// (feature-70) [`Reindex::Reparse`] for the one-time Markdown pass ([`MD_CHUNK_POLICY`]),
+    /// which also does what the run's other one-time checks owe the document. The flags are those
+    /// of [`Reindex::Incremental`] and mean the same. The document is not read again for those
+    /// checks, and the run records them as done, so when its chunks match, its tag and its field
+    /// rows are written here ([`SingleResult::MetadataRefreshed`]); the ordinary write of chunks
+    /// that differ holds them anyway.
+    ReparseMarkdown {
+        check_frontmatter: bool,
+        refresh_fields: bool,
+    },
     /// (#543) One file a watcher event names ([`reindex_single_file`]): [`Reindex::Incremental`]
     /// with neither one-time check, except that a file which now yields no chunks loses its row,
     /// as under [`Reindex::Reparse`], and comes back as [`SingleResult::NothingToIndex`]. Without
     /// this, a document emptied in place (or, on macOS, removed and written again, which FSEvents
     /// folds into one change) kept its earlier text's chunks searchable.
     Event,
+}
+
+impl Reindex {
+    /// (feature-70) Whether this is the re-read of a one-time pass (ADR-0029), of whichever
+    /// format: [`Reindex::Reparse`] or [`Reindex::ReparseMarkdown`].
+    pub(super) fn is_reparse(self) -> bool {
+        matches!(self, Reindex::Reparse | Reindex::ReparseMarkdown { .. })
+    }
 }

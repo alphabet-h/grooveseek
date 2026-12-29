@@ -47,7 +47,8 @@ pub(crate) struct StoredChunkSize {
     /// The length of its text in characters, 0 when the caller did not ask for one this small.
     pub(crate) chars: usize,
     /// Whether a chunk without a heading holds the line of one: the trace the Markdown parser
-    /// leaves of a short section it merged into the text before the first heading.
+    /// leaves of a short section it merged into the text before the first heading. `false` when
+    /// the caller did not ask for a chunk this small.
     pub(crate) heading_line: bool,
 }
 
@@ -392,7 +393,8 @@ impl Database {
     ///
     /// [`StoredChunkSize::heading_line`] looks for the `## ` line the Markdown parser writes when
     /// it merges a short section into the chunk before it. That line always follows a blank one,
-    /// so it is never the first of the chunk.
+    /// so it is never the first of the chunk. It is not looked for in a chunk of at most `floor`
+    /// bytes either, so that chunk's text is not read at all.
     pub(crate) fn chunk_sizes_for_path(
         &self,
         path: &str,
@@ -401,7 +403,7 @@ impl Database {
         let sql = "
             SELECT length(c.heading),
                    CASE WHEN octet_length(c.content) > ?2 THEN length(c.content) ELSE 0 END,
-                   CASE WHEN c.heading IS NULL
+                   CASE WHEN c.heading IS NULL AND octet_length(c.content) > ?2
                         THEN instr(c.content, char(10) || '## ') > 0 ELSE 0 END
               FROM chunks c JOIN documents d ON d.id = c.document_id
              WHERE d.path = ?1 ORDER BY c.chunk_index

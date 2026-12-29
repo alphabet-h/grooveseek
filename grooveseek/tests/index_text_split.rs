@@ -1,6 +1,6 @@
 //! feature-70: long text cut at its paragraphs through `groove index`, and the one-time re-read
 //! that catches up an index written before the cut, under a key of its own per format
-//! (`txt_chunk_policy`), beside the `.docx` and `.pptx` ones (ADR-0029).
+//! (`txt_chunk_policy`, `md_chunk_policy`), beside the `.docx` and `.pptx` ones (ADR-0029).
 //!
 //! Each test drives a knowledge base against the mock endpoint of [`crate::common::embed_cli`],
 //! so nothing downloads a model. An index an older version wrote is made by indexing with this
@@ -10,7 +10,9 @@
 
 mod common;
 
-use common::embed_cli::{DIM, Fixture, REJECT_MARKER, fixture, rejects_marker, stderr_of};
+use common::embed_cli::{
+    DIM, Fixture, REJECT_MARKER, done_line, fixture, rejects_marker, stderr_of,
+};
 use common::embed_mock::{DOC_MODEL, assert_dir_empty, openai_config_toml};
 use common::in_process::{open_in_process, run_in_hermetic_child};
 use grooveseek::config::Config;
@@ -424,4 +426,467 @@ fn disabling_txt_drops_its_rows_and_settles_the_policy() {
     configure(&fx, "", MD_AND_TXT, "");
     index_stderr(&fx);
     assert_eq!(column(&fx, "long.txt", "content").len(), 3);
+}
+
+// feature-70, the Markdown pass. Markdown is the first format with a one-time pass that has a
+// frontmatter, so its re-read also does what the run's other one-time checks owe the file.
+
+const MD_KEY: &str = "md_chunk_policy";
+const MD_POLICY: &str = "split-sections-over-16384-pieces-1500-widen-pow2";
+const FRONTMATTER_KEY: &str = "frontmatter_policy";
+const UNPARSED_TAG: &str = "frontmatter:unparsed";
+/// A frontmatter whose one defect is the open bracket, which makes the whole block unparsable.
+const BROKEN_FRONTMATTER: &str = "---\ntitle: [unclosed\n---\n\n";
+const STATUS_SCHEMA: &str = "[fields.status]\n";
+
+/// Twelve paragraphs that fill a piece each: 17,998 characters, over what one section may hold.
+fn huge() -> String {
+    vec![para("bittern", 1498); 12].join("\n\n")
+}
+
+/// Write `rel`'s rows back as the version before the cut left them: the pieces of a section in
+/// one row, the other rows as they are. `text` is what the file holds.
+fn undo_the_cut(fx: &Fixture, rel: &str, text: &str) {
+    let mut sections: Vec<(Option<String>, String)> = Vec::new();
+    let headings = column(fx, rel, "heading").into_iter();
+    for (heading, content) in headings.zip(column(fx, rel, "content")) {
+        let content = content.expect("chunks.content");
+        match sections.last_mut() {
+            Some((open, whole)) if *open == heading => {
+                whole.push_str("\n\n");
+                whole.push_str(&content);
+            }
+            _ => sections.push((heading, content)),
+        }
+    }
+    let rows: Vec<(Option<&str>, Option<u8>, &str)> = sections
+        .iter()
+        .map(|(heading, content)| {
+            assert!(
+                text.contains(content.as_str()),
+                "premise: the pieces make the section of {rel} again"
+            );
+            (
+                heading.as_deref(),
+                heading.as_ref().map(|_| 2),
+                content.as_str(),
+            )
+        })
+        .collect();
+    write_old_rows(fx, rel, text.as_bytes(), &rows);
+}
+
+/// A knowledge base of the Markdown files in `files`, indexed as the version before the cut of
+/// long sections left it, with no key that says how they were cut.
+fn index_of_whole_sections(prefix: &str, files: &[(&str, &str)]) -> Fixture {
+    let fx = fixture(prefix, files, TXT);
+    index_stderr(&fx);
+    for (rel, text) in files {
+        undo_the_cut(&fx, rel, text);
+    }
+    delete_meta(&fx, MD_KEY);
+    fx
+}
+
+/// Record `value` under `key`, as another version could have.
+fn set_meta(fx: &Fixture, key: &str, value: &str) {
+    db(fx)
+        .execute(
+            "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)",
+            [key, value],
+        )
+        .expect("write an index_meta key");
+}
+
+fn tags(fx: &Fixture, rel: &str) -> String {
+    db(fx)
+        .query_row("SELECT tags FROM documents WHERE path = ?1", [rel], |r| {
+            r.get(0)
+        })
+        .expect("read tags")
+}
+
+/// Make `rel` the row of a version that did not look at a frontmatter it could not parse: no tag
+/// on it, and no key that says it was looked at.
+fn forget_the_frontmatter_check(fx: &Fixture, rel: &str) {
+    db(fx)
+        .execute("UPDATE documents SET tags = '[]' WHERE path = ?1", [rel])
+        .expect("clear the tags");
+    delete_meta(fx, FRONTMATTER_KEY);
+}
+
+/// The declared fields the index holds for `rel`.
+fn fields_of(fx: &Fixture, rel: &str) -> Vec<(String, String)> {
+    let conn = db(fx);
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.key, f.value FROM document_fields f JOIN documents d ON d.id = f.document_id WHERE d.path = ?1 ORDER BY f.key, f.value",
+        )
+        .expect("prepare");
+    stmt.query_map([rel], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+fn active() -> Vec<(String, String)> {
+    vec![("status".to_string(), "active".to_string())]
+}
+
+fn hash_of(text: &str) -> Option<String> {
+    Some(sha256_hex(text.as_bytes()))
+}
+
+/// feature-70 T2-7: a Markdown file with one section too long for a chunk is announced with what
+/// the pass expects to embed, and only the pieces of that section are embedded: the sections
+/// around it keep their vectors. The run after it re-reads nothing.
+#[test]
+fn a_markdown_file_with_one_huge_section_re_embeds_only_its_pieces() {
+    let text = format!(
+        "## A\n\n{}\n\n## B\n\n{}\n\n## C\n\n{}\n",
+        para("alpaca", 200),
+        huge(),
+        para("cormorant", 200)
+    );
+    let fx = index_of_whole_sections("groove-f70-md-huge", &[("big.md", &text)]);
+    assert_eq!(chunk_ids(&fx, "big.md").len(), 3, "premise: one row each");
+
+    let before = fx.mock.requests().len();
+    let out = fx.run_index();
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Re-reading 1 unchanged .md document(s) once: sections over 16384 characters, and bodies over 1500 characters without a heading, are now split at paragraphs; only documents whose chunks change are re-embedded (at least about 12 pieces in 1 document(s))"),
+        "{stderr}"
+    );
+    let embedded = embedded_since(&fx, before);
+    assert_eq!(embedded.len(), 12);
+    assert!(
+        embedded.iter().all(|t| t.starts_with("bittern ")),
+        "{embedded:?}"
+    );
+    let done = done_line(&out);
+    assert!(done.contains("(this run: 12 embedded, 2 reused)"), "{done}");
+    assert_eq!(column(&fx, "big.md", "heading").len(), 14);
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+
+    let before = fx.mock.requests().len();
+    let stderr = index_stderr(&fx);
+    assert!(!stderr.contains("Re-reading"), "{stderr}");
+    assert_eq!(fx.requests_since(before).len(), 0);
+    assert_dir_empty(&fx.cache);
+}
+
+/// feature-70 T2-7: Markdown with nothing to cut is read once more, and that is all: no request,
+/// no document counted as updated, and the rows are the ones that were there.
+#[test]
+fn small_markdown_is_re_read_without_a_request() {
+    let text = format!(
+        "## A\n\n{}\n\n## B\n\n{}\n",
+        para("alpaca", 5000),
+        para("bittern", 200)
+    );
+    let fx = fixture("groove-f70-md-small", &[("small.md", &text)], TXT);
+    index_stderr(&fx);
+    delete_meta(&fx, MD_KEY);
+    let ids = chunk_ids(&fx, "small.md");
+    assert_eq!(ids.len(), 2, "premise: one row each");
+
+    let before = fx.mock.requests().len();
+    let stderr = index_stderr(&fx);
+    assert!(
+        stderr.contains("Re-reading 1 unchanged .md document(s) once: "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("(at least about 0 pieces in 0 document(s))"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(0 updated, "), "{stderr}");
+    assert_eq!(fx.requests_since(before).len(), 0);
+    assert_eq!(chunk_ids(&fx, "small.md"), ids);
+    assert_eq!(content_hash(&fx, "small.md"), hash_of(&text));
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+}
+
+/// feature-70 T2-7: a Markdown file whose pieces the endpoint refuses keeps the row it had,
+/// marked, and is cut once the endpoint takes it. The one beside it is cut at once.
+#[test]
+fn a_markdown_file_the_endpoint_refuses_is_marked_and_split_later() {
+    let taken = format!("## A\n\n{}\n", huge());
+    let refused = format!("## A\n\n{}\n\n{REJECT_MARKER}\n", huge());
+    let fx = index_of_whole_sections(
+        "groove-f70-md-refused",
+        &[("refused.md", &refused), ("taken.md", &taken)],
+    );
+    let old = column(&fx, "refused.md", "content");
+    assert_eq!(old.len(), 1, "premise: one row");
+    fx.answer_with(rejects_marker(413));
+    index_stderr(&fx);
+    assert_eq!(column(&fx, "taken.md", "content").len(), 12);
+    assert_eq!(column(&fx, "refused.md", "content"), old);
+    assert_eq!(content_hash(&fx, "refused.md").as_deref(), Some(AWAITING));
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+
+    fx.answer_normally();
+    let stderr = index_stderr(&fx);
+    assert!(!stderr.contains("Re-reading"), "{stderr}");
+    assert_eq!(column(&fx, "refused.md", "content").len(), 12);
+    assert_eq!(content_hash(&fx, "refused.md"), hash_of(&refused));
+}
+
+/// feature-70: a Markdown file the re-read finds nothing to index in, because `exclude_headings`
+/// has come to cover all of it, loses its row, as under `--force`, and counts as skipped.
+#[test]
+fn a_markdown_file_left_with_no_chunks_is_dropped() {
+    let text = format!("## Notes\n\n{}\n", para("alpaca", 200));
+    let fx = fixture("groove-f70-md-dropped", &[("notes.md", &text)], TXT);
+    index_stderr(&fx);
+    assert_eq!(chunk_ids(&fx, "notes.md").len(), 1, "premise: indexed");
+    configure(&fx, "exclude_headings = [\"Notes\"]\n", MD_AND_TXT, "");
+    delete_meta(&fx, MD_KEY);
+
+    let out = fx.run_index();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let done = done_line(&out);
+    assert!(done.contains(", 1 skipped, "), "{done}");
+    assert_eq!(content_hash(&fx, "notes.md"), None);
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+}
+
+/// feature-70 T2-8: the run that owes an index both the Markdown pass and the one-time look at
+/// each frontmatter does both over a file whose chunks do not change: the tag is written, nothing
+/// is embedded, and the row is settled, not marked for another read.
+#[test]
+fn the_pass_still_tags_a_broken_frontmatter() {
+    let text = format!("{BROKEN_FRONTMATTER}## A\n\n{}\n", para("alpaca", 80));
+    let fx = fixture("groove-f70-md-tag", &[("broken.md", &text)], TXT);
+    index_stderr(&fx);
+    forget_the_frontmatter_check(&fx, "broken.md");
+    delete_meta(&fx, MD_KEY);
+
+    let before = fx.mock.requests().len();
+    let stderr = index_stderr(&fx);
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+    assert_eq!(
+        meta(&fx, FRONTMATTER_KEY).as_deref(),
+        Some("tag-unparsed"),
+        "{stderr}"
+    );
+    let tags = tags(&fx, "broken.md");
+    assert!(
+        tags.contains(UNPARSED_TAG),
+        "both checks are recorded as done, and the tags are {tags}:\n{stderr}"
+    );
+    assert!(stderr.contains(", 1 frontmatter unparsed), "), "{stderr}");
+    assert_eq!(fx.requests_since(before).len(), 0);
+    assert_eq!(content_hash(&fx, "broken.md"), hash_of(&text));
+
+    let stderr = index_stderr(&fx);
+    assert!(!stderr.contains("Re-reading"), "{stderr}");
+    assert!(!stderr.contains("warning: broken.md"), "{stderr}");
+}
+
+/// feature-70 T2-8: likewise for the fields a schema has come to declare since the last run.
+#[test]
+fn the_pass_still_records_newly_declared_fields() {
+    let text = format!(
+        "---\nstatus: active\n---\n\n## A\n\n{}\n",
+        para("alpaca", 80)
+    );
+    let fx = fixture("groove-f70-md-fields", &[("active.md", &text)], TXT);
+    index_stderr(&fx);
+    assert!(fields_of(&fx, "active.md").is_empty(), "premise: no schema");
+    fx.layout.write("groove-schema.toml", STATUS_SCHEMA);
+    delete_meta(&fx, MD_KEY);
+
+    let before = fx.mock.requests().len();
+    let stderr = index_stderr(&fx);
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+    assert_eq!(
+        meta(&fx, "declared_fields").as_deref(),
+        Some(r#"["status"]"#),
+        "{stderr}"
+    );
+    assert_eq!(
+        fields_of(&fx, "active.md"),
+        active(),
+        "both checks are recorded as done:\n{stderr}"
+    );
+    assert_eq!(fx.requests_since(before).len(), 0);
+    assert_eq!(content_hash(&fx, "active.md"), hash_of(&text));
+}
+
+/// feature-70: a Markdown file the pass does cut gets its tag, or its fields, from the write of
+/// its new chunks.
+#[test]
+fn a_split_markdown_file_also_gets_its_tag_and_fields() {
+    let broken = format!("{BROKEN_FRONTMATTER}## A\n\n{}\n", huge());
+    let fields = format!("---\nstatus: active\n---\n\n## A\n\n{}\n", huge());
+    let fx = index_of_whole_sections(
+        "groove-f70-md-both",
+        &[("active.md", &fields), ("broken.md", &broken)],
+    );
+    forget_the_frontmatter_check(&fx, "broken.md");
+    fx.layout.write("groove-schema.toml", STATUS_SCHEMA);
+
+    let stderr = index_stderr(&fx);
+    for rel in ["active.md", "broken.md"] {
+        assert_eq!(column(&fx, rel, "content").len(), 12, "{rel}:\n{stderr}");
+    }
+    let tags = tags(&fx, "broken.md");
+    assert!(tags.contains(UNPARSED_TAG), "{tags}");
+    assert_eq!(fields_of(&fx, "active.md"), active());
+    assert!(stderr.contains(", 1 frontmatter unparsed), "), "{stderr}");
+}
+
+/// feature-70: on an index whose frontmatters were looked at before, the pass reads a broken one
+/// again and so names it, but does not count it: nothing about it is new to the index.
+#[test]
+fn the_pass_names_a_broken_frontmatter_without_counting_it() {
+    let text = format!("{BROKEN_FRONTMATTER}## A\n\n{}\n", para("alpaca", 80));
+    let fx = fixture("groove-f70-md-named", &[("broken.md", &text)], TXT);
+    index_stderr(&fx);
+    delete_meta(&fx, MD_KEY);
+
+    let stderr = index_stderr(&fx);
+    assert!(
+        stderr.contains("warning: broken.md: failed to parse YAML frontmatter"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(", 0 frontmatter unparsed), "), "{stderr}");
+    assert!(tags(&fx, "broken.md").contains(UNPARSED_TAG));
+    assert_eq!(content_hash(&fx, "broken.md"), hash_of(&text));
+}
+
+/// feature-70: `.MD` is read by the same parser, so the pass, and the check it does along with
+/// it, cover it too.
+#[test]
+fn an_upper_case_md_is_checked_by_the_pass() {
+    let text = format!("{BROKEN_FRONTMATTER}## A\n\n{}\n", para("alpaca", 80));
+    let fx = fixture("groove-f70-md-upper", &[("LOUD.MD", &text)], TXT);
+    index_stderr(&fx);
+    forget_the_frontmatter_check(&fx, "LOUD.MD");
+    delete_meta(&fx, MD_KEY);
+
+    let stderr = index_stderr(&fx);
+    assert!(
+        stderr.contains("Re-reading 1 unchanged .md document(s) once"),
+        "{stderr}"
+    );
+    let tags = tags(&fx, "LOUD.MD");
+    assert!(tags.contains(UNPARSED_TAG), "{tags}");
+}
+
+/// feature-70: a run that owes both passes announces them in the order it records their keys.
+#[test]
+fn both_text_passes_announce_txt_before_md() {
+    let (txt, md) = (para("alpaca", 200), para("bittern", 200));
+    let fx = fixture("groove-f70-order", &[("a.md", &md), ("b.txt", &txt)], TXT);
+    index_stderr(&fx);
+    delete_meta(&fx, TXT_KEY);
+    delete_meta(&fx, MD_KEY);
+
+    let stderr = index_stderr(&fx);
+    let at = |format: &str| {
+        stderr
+            .find(&format!("Re-reading 1 unchanged {format} document(s) once"))
+            .unwrap_or_else(|| panic!("no notice for {format}:\n{stderr}"))
+    };
+    assert!(at(".txt") < at(".md"), "{stderr}");
+}
+
+/// feature-70: a `.txt` renamed to `.md` between the versions is cut by the parser it has now,
+/// and leaves no row under its old name.
+#[test]
+fn a_text_renamed_to_markdown_is_split_by_its_new_parser() {
+    let text = long_txt();
+    let fx = index_of_whole_files("groove-f70-crossed", &[("notes.txt", &text)]);
+    delete_meta(&fx, MD_KEY);
+    std::fs::rename(fx.kb().join("notes.txt"), fx.kb().join("notes.md")).expect("rename");
+
+    index_stderr(&fx);
+    assert_eq!(content_hash(&fx, "notes.txt"), None);
+    assert_eq!(column(&fx, "notes.md", "content").len(), 3);
+    assert_eq!(content_hash(&fx, "notes.md"), hash_of(&text));
+    assert_eq!(meta(&fx, TXT_KEY).as_deref(), Some(TXT_POLICY));
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+}
+
+/// feature-70: a `.txt` renamed under its own parser keeps its old row under the new name, where
+/// the pass finds it.
+#[test]
+fn a_renamed_txt_is_split_under_its_new_name() {
+    let text = long_txt();
+    let fx = index_of_whole_files("groove-f70-renamed", &[("a.txt", &text)]);
+    std::fs::rename(fx.kb().join("a.txt"), fx.kb().join("b.txt")).expect("rename");
+
+    let stderr = index_stderr(&fx);
+    assert!(
+        stderr.contains("Re-reading 1 unchanged .txt document(s) once"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(", 1 renamed, "), "{stderr}");
+    assert_eq!(content_hash(&fx, "a.txt"), None);
+    assert_eq!(column(&fx, "b.txt", "content").len(), 3);
+    assert_eq!(meta(&fx, TXT_KEY).as_deref(), Some(TXT_POLICY));
+}
+
+/// feature-70: a key that names another way to cut opens its pass as an absent one does.
+#[test]
+fn a_policy_key_of_another_value_opens_the_pass() {
+    let (txt, md) = (long_txt(), format!("## A\n\n{}\n", huge()));
+    let files = [("a.md", md.as_str()), ("b.txt", txt.as_str())];
+    let fx = fixture("groove-f70-other-value", &files, TXT);
+    index_stderr(&fx);
+    undo_the_cut(&fx, "a.md", &md);
+    write_old_rows(&fx, "b.txt", txt.as_bytes(), &[(None, None, &txt)]);
+    set_meta(&fx, TXT_KEY, "paragraphs-1000-widen-pow2");
+    set_meta(
+        &fx,
+        MD_KEY,
+        "split-sections-over-16384-pieces-1000-widen-pow2",
+    );
+
+    let stderr = index_stderr(&fx);
+    for format in [".txt", ".md"] {
+        let notice = format!("Re-reading 1 unchanged {format} document(s) once");
+        assert!(stderr.contains(&notice), "{format}:\n{stderr}");
+    }
+    assert_eq!(column(&fx, "b.txt", "content").len(), 3);
+    assert_eq!(column(&fx, "a.md", "content").len(), 12);
+    assert_eq!(meta(&fx, TXT_KEY).as_deref(), Some(TXT_POLICY));
+    assert_eq!(meta(&fx, MD_KEY).as_deref(), Some(MD_POLICY));
+}
+
+/// feature-70: every piece of a section carries its heading, so a word only the heading has finds
+/// each of them, with and without the context in front of the chunks. The sections on either side
+/// have the same text, so nothing but the heading can put its pieces ahead of theirs, whichever
+/// way a tie falls.
+#[test]
+fn every_piece_of_a_section_is_found_by_its_heading() {
+    let text = ["Marsh birds", "Quasar log", "Reed birds"]
+        .map(|heading| format!("## {heading}\n\n{}\n", huge()))
+        .join("\n");
+    for enabled in [false, true] {
+        let fx = fixture(
+            &format!("groove-f70-heading-{enabled}"),
+            &[("log.md", &text)],
+            &format!("\n[contextual]\nenabled = {enabled}\n"),
+        );
+        index_stderr(&fx);
+        assert_eq!(fx.chunks(), 36, "premise: every section is cut");
+        let hits = common::cli::search_json(fx.cmd(), fx.kb(), "quasar", &["--limit", "20"]);
+        let headings: Vec<&str> = hits["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|hit| hit["heading"].as_str().unwrap_or("(no heading)"))
+            .collect();
+        assert_eq!(
+            headings.get(..12),
+            Some(["Quasar log"; 12].as_slice()),
+            "enabled = {enabled}"
+        );
+    }
 }
