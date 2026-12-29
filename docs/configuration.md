@@ -22,6 +22,9 @@ reranker = "bge-v2-m3"
 # measured on, and far less for short ones. A search scores `limit * 5`
 # candidates, or 50 if that is more. The model scores at
 # most 16 of them at a time, which bounds the memory it needs.
+# With a very large .txt in the knowledge base the candidates are its pieces, up
+# to 512 tokens each: over a .txt of 50 MiB a search with the default limit took
+# about 95 s on that machine.
 rerank_by_default = true
 fastembed_cache_dir = "/home/you/.cache/huggingface/hub"
 

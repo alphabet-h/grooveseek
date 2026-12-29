@@ -14,6 +14,16 @@ Do not reach for `format-local` here: it renders in the *reader's* timezone, so 
 
 ## [Unreleased]
 
+### Changed
+
+- **`.txt` files, and Markdown without `##`/`###` headings, are split at paragraphs into chunks of up to about 1,500 characters; a Markdown section over 16,384 characters is split the same way under its own heading.** Such a text used to be one chunk, and a built-in embedding model reads only the first 512 tokens of a chunk. A file yields at most 512 chunks unless it already had more sections: past that the pieces are made larger, never dropped ([ADR-0033](docs/decisions/0033-split-long-text-at-paragraphs.md)) (kuriya 797).
+- **The first `groove index` of this version re-reads unchanged `.txt` and `.md` files once and re-embeds only the chunks that change, which can take hours.** Stop every running `groove serve` first (a daemon, or one an MCP client started). Run `groove index` from the CLI with the same `--config` until it finishes, then start the new version; search is down in between ([steps](docs/usage.md#updating-an-existing-index-to-paragraph-splitting-v1250)). With BGE-M3 one piece took about 0.9 s on the machine this was measured on. That is about 4 hours for 1,000 `.txt` files of 20,000 characters; one 50 MiB `.txt` took about 7 minutes. The time per piece varies by an order of magnitude with the model, the machine and the endpoint. `groove index` prints roughly how many pieces it expects to embed, and later an estimate of the time (not under `--quiet` or MCP `rebuild_index`). With an OpenAI-compatible endpoint, every piece of a `.txt` over 1,500 characters is sent to it, which adds requests and billed tokens (kuriya 797).
+- **A reranked search over a very large `.txt` is slower**, because it now scores the pieces: over a 50 MiB `.txt`, a search with the default limit took about 95 s instead of about 15 s (kuriya 797).
+
+### Fixed
+
+- **Parent expansion no longer reads a whole document into memory to find out that it is over `max_expanded_tokens`.** It now adds up the chunk lengths in SQL first. Results do not change (kuriya 797).
+
 ### Internal
 
 - **Dev and test builds carry less debug info, which roughly halves `target/debug`.** `[profile.dev]` now sets `debug = "line-tables-only"` for this workspace's crates and `debug = false` for dependencies. On Windows, a clean target directory after `cargo build -p grooveseek --examples` and `cargo test -p grooveseek --lib --test http_transport --no-run` went from 7,434 MB to 3,943 MB. Backtraces still give file and line for this workspace's functions. A debugger no longer shows their variables unless you set `CARGO_PROFILE_DEV_DEBUG=full`. Release builds and the distributed binaries are unchanged (kuriya 1315).
