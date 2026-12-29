@@ -22,7 +22,7 @@ MCP クライアントを GrooveSeek に向ける方法 — stdio の `.mcp.json
 }
 ```
 
-> **`groove.toml` がプロジェクト内にある場合**は、`args` の `serve` の前に `"--config", "/abs/path/to/groove.toml"` を足すこと。groove は config を**置き場所**でどこまで信頼するか決めるので、見つけただけのファイルは特権的なキーが既定へ戻される — `[parsers]` もその 1 つで、Markdown 以外の KB が Markdown だけとして提供されることになる。同じ config を読む他の `groove` 実行にも同様に効き、**特に `index` で効く**。[信頼する置き場所 / しない置き場所](configuration.ja.md#信頼する置き場所--しない置き場所) を参照。バイナリの隣にある config や `groove service install` が置いた config はそのまま信頼される。
+> **`groove.toml` がプロジェクト内にある場合**は、`args` の `serve` の前に `"--config", "/abs/path/to/groove.toml"` を足すこと。groove は config を**置き場所**でどこまで信頼するか決めるので、見つけただけのファイルは特権的なキーが既定へ戻される — `[parsers]` もその 1 つで、Markdown 以外の KB が Markdown だけとして提供されることになる。同じ config を読む他の `groove` 実行にも同様に効き、**特に `index` で効く**。[信頼する置き場所 / しない置き場所](configuration.ja.md#信頼する置き場所--しない置き場所) を参照。バイナリの隣にある config や `groove service install` が置いた config はそのまま信頼される。ただし後者は `groove index` が自分では見つけないので、`index` では `--config` で名指しする。
 
 多言語モデル + 再ランクを有効化する場合:
 
@@ -112,7 +112,7 @@ Claude Code セッション内部からナレッジベースを編集する (ま
 }
 ```
 
-> **`groove.toml` がバイナリの隣ではなくプロジェクトの隣にあるなら、ここでも名指しすること**: `groove --config /abs/path/groove.toml index`。見つけただけの config は `[parsers]` が Markdown のみへ戻され ([信頼する置き場所 / しない置き場所](configuration.ja.md#信頼する置き場所--しない置き場所))、`groove index` は**訪れなかった document を削除する** — つまり既定の parser 集合で再構築する hook は、アップグレード後の最初の編集で、索引済みの `.txt` / PDF / Office 文書 / ソースコードをすべて索引から消す。バイナリの隣にある config や `groove service install` が置いた config は信頼されるので何も足さなくてよい。
+> **`groove.toml` がバイナリの隣ではなくプロジェクトの隣にあるなら、ここでも名指しすること**: `groove --config /abs/path/groove.toml index`。見つけただけの config は `[parsers]` が Markdown のみへ戻され ([信頼する置き場所 / しない置き場所](configuration.ja.md#信頼する置き場所--しない置き場所))、`groove index` は**訪れなかった document を削除する** — つまり既定の parser 集合で再構築する hook は、アップグレード後の最初の編集で、索引済みの `.txt` / PDF / Office 文書 / ソースコードをすべて索引から消す。バイナリの隣にある config なら何も足さなくてよい。`groove service install` が置いた config も信頼されるが、`groove index` は自分では見つけないので、`--config` で名指しする。
 
 `groove index` の SHA-256 差分検出により 2 回目以降は高速 (小さな KB なら大抵 1 秒未満)。ツールペイロードを精査して編集ファイルが `$KB_PATH` 配下のときだけ再構築する、より精密なシェルスクリプトがリポジトリ同梱 — [`grooveseek/examples/hooks/`](https://github.com/alphabet-h/grooveseek/blob/main/grooveseek/examples/hooks/README.ja.md) 参照 (まさにこのために `GROOVE_CONFIG` を受け取る)。
 

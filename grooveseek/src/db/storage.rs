@@ -39,6 +39,19 @@ pub struct StoredChunkVector {
     pub embedding: Vec<u8>,
 }
 
+/// (feature-70) How large one stored chunk is, as [`Database::chunk_sizes_for_path`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoredChunkSize {
+    /// The length of its heading in characters, `None` without one.
+    pub(crate) heading_chars: Option<usize>,
+    /// The length of its text in characters, 0 when the caller did not ask for one this small.
+    pub(crate) chars: usize,
+    /// Whether a chunk without a heading holds the line of one: the trace the Markdown parser
+    /// leaves of a short section it merged into the text before the first heading. `false` when
+    /// the caller did not ask for a chunk this small.
+    pub(crate) heading_line: bool,
+}
+
 /// (feature-69) The vector a chunk is written with.
 ///
 /// `Stored` holds bytes read back from `vec_chunks` and is written as that BLOB, not turned
@@ -367,6 +380,50 @@ impl Database {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// (feature-70) The size of each chunk of `path`, in chunk_index order, without its text
+    /// leaving SQLite. Empty when the index holds no such document.
+    ///
+    /// A chunk of at most `floor` bytes, and so of at most `floor` characters, comes back as 0
+    /// characters: its text is not counted. SQLite's `length` stops at a NUL, so a text that
+    /// holds one comes back shorter than it is.
+    ///
+    /// [`StoredChunkSize::heading_line`] looks for the `## ` line the Markdown parser writes when
+    /// it merges a short section into the chunk before it. That line always follows a blank one,
+    /// so it is never the first of the chunk. It is not looked for in a chunk of at most `floor`
+    /// bytes either, so that chunk's text is not read at all.
+    pub(crate) fn chunk_sizes_for_path(
+        &self,
+        path: &str,
+        floor: usize,
+    ) -> Result<Vec<StoredChunkSize>> {
+        let sql = "
+            SELECT length(c.heading),
+                   CASE WHEN octet_length(c.content) > ?2 THEN length(c.content) ELSE 0 END,
+                   CASE WHEN c.heading IS NULL AND octet_length(c.content) > ?2
+                        THEN instr(c.content, char(10) || '## ') > 0 ELSE 0 END
+              FROM chunks c JOIN documents d ON d.id = c.document_id
+             WHERE d.path = ?1 ORDER BY c.chunk_index
+        ";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![path, i64::try_from(floor)?], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (heading_chars, chars, heading_line) = r?;
+            out.push(StoredChunkSize {
+                heading_chars: heading_chars.map(usize::try_from).transpose()?,
+                chars: usize::try_from(chars)?,
+                heading_line,
+            });
         }
         Ok(out)
     }
@@ -811,6 +868,36 @@ impl Database {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// How many tokens the first `row_cap` chunks of one document add up to, without reading
+    /// their text; 0 when there are none. Lets the parent retriever turn a large document away
+    /// before [`Self::fetch_chunks_by_index_range`] brings its rows into memory.
+    ///
+    /// `row_cap` is the `max_rows` of that fetch. A document of more rows is not measured to its
+    /// end: the caller turns it away by the number of rows, whatever they add up to.
+    ///
+    /// Equal to the total [`crate::parent::expand_parent`] takes over the same rows once it has
+    /// read them. That goes by `token_count`, or by `content.len() / 4` where there is none, and
+    /// [`Self::insert_chunk_with_vector`], the only writer, stores `content.len() / 4` as the
+    /// `token_count`. So the division is made row by row, not on the sum.
+    ///
+    /// `token_count` is not summed itself because the column sits after `content`: to reach it
+    /// SQLite walks the overflow pages of the text, which is the whole document again.
+    /// `octet_length` is answered from the record header.
+    pub(crate) fn estimated_tokens_of_document(&self, doc_id: i64, row_cap: u32) -> Result<u64> {
+        // NULL, not 0, is what SUM gives over no rows.
+        let total: Option<i64> = self.conn.query_row(
+            "SELECT SUM(n) FROM (
+                 SELECT octet_length(content) / 4 AS n FROM chunks
+                 WHERE document_id = ?1
+                 ORDER BY chunk_index
+                 LIMIT ?2
+             )",
+            params![doc_id, row_cap],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(total.unwrap_or(0))?)
     }
 
     /// Replace every `document_fields` row of `path` with `rows` (feature-58).

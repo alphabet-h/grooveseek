@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 use crate::db::{CasDelete, ChunkVector, Database, FrontmatterTopic, PathIdHash};
@@ -36,12 +36,15 @@ pub(crate) use single_file::{
 };
 
 use rename::{detect_renames, read_crossed_rename_again_explained};
+#[cfg(test)]
+use reuse::rereads_unchanged_docx;
 use reuse::{
-    OncePass, Reindex, VectorSource, counted, decide_table_rows, docx_reread_notice,
+    OncePass, Reindex, Reread, VectorSource, counted, decide_table_rows, docx_reread_notice,
     docx_rows_reread_notice, docx_table_reread_notice, embed_input_for, embed_input_from,
-    explain_reparsed_table_rows, indexed_hash_for, plan_vector_reuse, pptx_reread_notice,
-    pptx_rows_reread_notice, rereads_unchanged_as, rereads_unchanged_docx, stale_row,
-    stored_chunks_match, write_matching_chunks_meta, write_reparsed_table_rows,
+    estimated_pieces_of, explain_reparsed_table_rows, indexed_hash_for, md_reread_notice,
+    plan_vector_reuse, pptx_reread_notice, pptx_rows_reread_notice, reread_totals,
+    rereads_unchanged_as, stale_row, stored_chunks_match, txt_reread_notice,
+    write_matching_chunks_meta, write_reparsed_table_rows,
 };
 use single_file::{
     SinglePathLook, deindex_outside_kb, index_single_disk_entry, look_at_single_path,
@@ -693,6 +696,65 @@ fn frontmatter_topic_of(registry: &Registry, rel: &str, bytes: &[u8]) -> Option<
         .and_then(|parser| parser.frontmatter_topic(bytes, rel))
 }
 
+/// What this run's one-time checks owe an unchanged Markdown document that was read again (#251,
+/// feature-58), and the document's result. `written` names the bytes `parsed` came from, which the
+/// caller has found to be the ones the row was written from.
+///
+/// Each check decides its own write. Under `check_frontmatter` a frontmatter that failed to parse
+/// gets the document's metadata -- which is where the tag lives -- written again. Under
+/// `refresh_fields` the document's declared fields are written again. Nothing else is touched, and
+/// a document neither check has anything to write for is left exactly as it was.
+///
+/// The read made for these checks alone ends here ([`Reindex::Incremental`]), and (feature-70) so
+/// does the re-read of the one-time Markdown pass, when it finds the chunks the index holds
+/// ([`Reindex::ReparseMarkdown`]). The re-read of another format ([`Reindex::Reparse`]) comes here
+/// as well, but is owed neither check, so nothing is written for it.
+fn write_owed_metadata(
+    db: &Database,
+    written: &DiskEntry,
+    parsed: &crate::parser::ParsedDocument,
+    size_bytes: u64,
+    declared: DeclaredSet<'_>,
+    check_frontmatter: bool,
+    refresh_fields: bool,
+) -> Result<Reindexed> {
+    let tag_it = check_frontmatter && parsed.frontmatter_error.is_some();
+    if !tag_it && !refresh_fields {
+        return Ok(Reindexed {
+            result: SingleResult::Unchanged,
+            reason: None,
+        });
+    }
+    let tx = db.begin_transaction()?;
+    if tag_it {
+        let (category, topic) = extract_category_topic(&written.rel);
+        db.update_document_meta(
+            &written.rel,
+            parsed.frontmatter.title.as_deref(),
+            parsed.frontmatter.topic.as_deref().or(topic.as_deref()),
+            category.as_deref(),
+            parsed.frontmatter.depth.as_deref(),
+            &parsed.frontmatter.tags,
+            parsed.frontmatter.date.as_deref(),
+            &written.hash,
+            size_bytes,
+        )?;
+    }
+    // (codex P2 round 9 on PR #291) `declared_fields: None` means the caller does not yet
+    // know the current set (see [`index_single_disk_entry`]'s doc) -- leave the row as the last
+    // completed pass left it rather than write nothing where something declared may already exist.
+    if refresh_fields {
+        write_declared_rows_or_mark_dirty(db, &written.rel, &parsed.frontmatter.extra, declared)?;
+    }
+    tx.commit()?;
+    Ok(Reindexed {
+        result: SingleResult::MetadataRefreshed {
+            frontmatter_unparsed: tag_it,
+        },
+        reason: None,
+    })
+}
+
 // (AX-40) These two stay in this file while the rest of single-file indexing lives in
 // `single_file`: `tests/doctor_cli.rs` reads this file's source to check that the shared
 // insertion path resolves the chunking policy and `reindex_single_file` does not.
@@ -704,6 +766,11 @@ fn frontmatter_topic_of(registry: &Registry, rel: &str, bytes: &[u8]) -> Option<
 /// plan that decided which chunks to embed ([`ChunkVectorCounts::of_plan`]) or, for the
 /// meta-only write, as every chunk kept ([`ChunkVectorCounts::all_reused`]). Callers that want
 /// it go through [`counted`], which keeps it only for an `Updated` result.
+///
+/// (feature-70) `after_slice` is called as soon as a slice of this document's chunks has been
+/// embedded, with the number of chunks in it and the time that took. The parse, the database and
+/// `after_slice` itself are not in that time ([`progress::PassRate`]). A caller that measures
+/// nothing passes `None`.
 #[allow(clippy::too_many_arguments)]
 fn index_single_disk_entry_explained(
     db: &Database,
@@ -716,15 +783,20 @@ fn index_single_disk_entry_explained(
     declared: DeclaredSet<'_>,
     row_dropped_unless_updated: bool,
     counts: &mut ChunkVectorCounts,
+    after_slice: Option<&mut dyn FnMut(usize, Duration)>,
 ) -> Result<Reindexed> {
     let force = mode == Reindex::Force;
-    // (feature-62) A re-read the one-time docx pass asked for: past the fast path below, but
-    // not a forced one.
-    let reparse = mode == Reindex::Reparse;
+    // (feature-62) A re-read a one-time pass asked for: past the fast path below, but not a
+    // forced one.
+    let reparse = mode.is_reparse();
     // (kuriya 608) The re-read of a same-bytes rename: past the fast path, not forced either.
     let renamed = mode == Reindex::Renamed;
     let (refresh_frontmatter, refresh_fields) = match mode {
         Reindex::Incremental {
+            check_frontmatter,
+            refresh_fields,
+        }
+        | Reindex::ReparseMarkdown {
             check_frontmatter,
             refresh_fields,
         } => (check_frontmatter, refresh_fields),
@@ -915,46 +987,15 @@ fn index_single_disk_entry_explained(
                 reason: Some(SkipReason::ChangedDuringRead),
             });
         }
-        // (#251 / feature-58) Two reasons open an unchanged file, and each decides
-        // its own write: a broken frontmatter gets its metadata -- which is where
-        // the tag lives -- written again; a changed declared-key set gets the
-        // document's rows written again. A clean file under the first reason
-        // alone is left exactly as it was.
-        let broken = parsed.frontmatter_error.is_some();
-        let tag_it = broken && refresh_frontmatter;
-        if !tag_it && !refresh_fields {
-            return Ok(Reindexed {
-                result: SingleResult::Unchanged,
-                reason: None,
-            });
-        }
-        let tx = db.begin_transaction()?;
-        if tag_it {
-            db.update_document_meta(
-                &entry.rel,
-                parsed.frontmatter.title.as_deref(),
-                parsed.frontmatter.topic.as_deref().or(topic.as_deref()),
-                category.as_deref(),
-                parsed.frontmatter.depth.as_deref(),
-                &parsed.frontmatter.tags,
-                parsed.frontmatter.date.as_deref(),
-                &written.hash,
-                size_bytes,
-            )?;
-        }
-        // (codex P2 round 9 on PR #291) `declared_fields: None` means the caller does not yet
-        // know the current set (see this fn's doc) -- leave the row as the last completed pass
-        // left it rather than write nothing where something declared may already exist.
-        if refresh_fields {
-            write_declared_rows_or_mark_dirty(db, &entry.rel, &parsed.frontmatter.extra, declared)?;
-        }
-        tx.commit()?;
-        return Ok(Reindexed {
-            result: SingleResult::MetadataRefreshed {
-                frontmatter_unparsed: tag_it,
-            },
-            reason: None,
-        });
+        return write_owed_metadata(
+            db,
+            &written,
+            &parsed,
+            size_bytes,
+            declared,
+            refresh_frontmatter,
+            refresh_fields,
+        );
     }
 
     if parsed.chunks.is_empty() {
@@ -1031,6 +1072,9 @@ fn index_single_disk_entry_explained(
     // just parsed: the pass re-reads a row because its hash matched the scan's, and a row another
     // writer rehashed since (newer bytes, same text) would otherwise keep rows computed from the
     // older bytes under its new hash, which the fast path then never revisits (spec R7.7).
+    // (feature-70) And unless it is Markdown, the one format of a pass with a frontmatter, and the
+    // run owes it one of the other one-time checks. This read stands in for theirs, which the
+    // entry does not get, and the run records them as done.
     if reparse && chunks_unchanged {
         return match &table_rows {
             Some(decision) if !decision.matches && decision.stored_hash != entry.hash => {
@@ -1052,10 +1096,15 @@ fn index_single_disk_entry_explained(
                     parsed.frontmatter_error.is_some(),
                 )?))
             }
-            _ => Ok(Reindexed {
-                result: SingleResult::Unchanged,
-                reason: None,
-            }),
+            _ => write_owed_metadata(
+                db,
+                &written,
+                &parsed,
+                size_bytes,
+                declared,
+                refresh_frontmatter,
+                refresh_fields,
+            ),
         };
     }
 
@@ -1134,6 +1183,12 @@ fn index_single_disk_entry_explained(
         .collect();
     let embed_result = if texts.is_empty() {
         Ok(Vec::new())
+    } else if let Some(after_slice) = after_slice {
+        let mut since = Instant::now();
+        embedder.embed_texts_observed(&texts, &mut |pieces| {
+            after_slice(pieces, since.elapsed());
+            since = Instant::now();
+        })
     } else {
         embedder.embed_texts(&texts)
     };
@@ -1342,9 +1397,10 @@ pub(crate) const PRUNE_BATCH: usize = 64;
 /// nothing, and the batches before it stay committed. The `kept_changed` those earlier batches
 /// counted is dropped with the `Err`, so no note is printed for it; the next run judges those
 /// rows again. The returned `kept` paths are rows this run did not read; at the end of the run
-/// the caller marks those a stale one-time pass covers, and under `force` every one, with
-/// [`HASH_AWAITING_REPARSE`] (ADR-0031). With `mark_kept` (a forced run) each batch also marks
-/// its kept rows in its own transaction, so a later batch's `Err` cannot leave them unmarked.
+/// the caller marks those a stale `.docx` or `.pptx` pass covers, and under `force` every one,
+/// with [`HASH_AWAITING_REPARSE`] (ADR-0031), and leaves the others as they are. With
+/// `mark_kept` (a forced run) each batch also marks its kept rows in its own transaction, so a
+/// later batch's `Err` cannot leave them unmarked.
 fn prune_candidates(
     db: &Database,
     snapshot: &PathIdHash,
@@ -1448,7 +1504,11 @@ pub struct IndexResult {
     /// over an older index -- the unchanged ones the one-time check tagged.
     /// Per run, like [`Self::updated`]: a file that has not changed is not
     /// re-parsed and so is not re-counted once the check has run; the `force`
-    /// argument of [`rebuild_index`] re-parses everything.
+    /// argument of [`rebuild_index`] re-parses everything. (feature-70) The
+    /// one-time Markdown pass does parse such a file once more, and names it. It
+    /// adds nothing to the count for one whose chunks stay as they were. One it
+    /// cuts anew, one it finds no chunks in and one it skips are counted, as in
+    /// any other run.
     pub frontmatter_unparsed: u32,
     /// (ADR-0023) Entries the walk left out because their name is not one the
     /// index can hold ([`crate::resources::doc_is_addressable`]): a file, or a
@@ -1644,6 +1704,15 @@ pub enum SingleResult {
     /// **この文書の frontmatter が壊れていたか** — 集計はそれだけを
     /// [`IndexResult::frontmatter_unparsed`] に数える。宣言 key の書き直しだけで
     /// 通った文書は `false` で返り、`[index].fail_on_frontmatter_error` を動かさない。
+    ///
+    /// (feature-70) The one-time Markdown pass returns it too, when the chunks match and the run
+    /// owes the document one of the two writes. The pass parses every unchanged Markdown file, so
+    /// it names each broken frontmatter on stderr again. The value is `true`, and the document
+    /// counted, only when the run owes the one-time check as well: where that check is done, the
+    /// document has its tag, and `[index].fail_on_frontmatter_error` must not fail a run over a
+    /// document that stays as it was. One the pass cuts anew, one it finds no chunks in and one it
+    /// skips do not come back as this: they are [`SingleResult::Updated`] or
+    /// [`SingleResult::Skipped`], and count as in any other run.
     MetadataRefreshed { frontmatter_unparsed: bool },
     /// (BU-20) 開いた handle が「集めた時のファイルではない」と答えた
     /// (hardlink / symlink / 非通常ファイル / handle 側 size 超過)。
@@ -1837,7 +1906,17 @@ pub fn rebuild_index(
         db.read_pptx_table_rows_policy()?.as_deref() == Some(PPTX_TABLE_ROWS_POLICY);
     let refresh_pptx = !force && !(pptx_current && rows_pptx_current);
     let rows_pptx_alone_stale = pptx_current && !rows_pptx_current;
-    let passes = [
+    // (feature-70) And `.txt`, whose rows were written while a file was one chunk
+    // ([`TXT_CHUNK_POLICY`]).
+    let refresh_txt = !force && db.read_txt_chunk_policy()?.as_deref() != Some(TXT_CHUNK_POLICY);
+    // And Markdown, whose rows were written while a section was one chunk at any length
+    // ([`MD_CHUNK_POLICY`]). A key apart from the frontmatter one above: the two ask different
+    // things of the same files, and a run may owe either without the other.
+    let refresh_md = !force && db.read_md_chunk_policy()?.as_deref() != Some(MD_CHUNK_POLICY);
+    // Two groups of passes, which differ only in what they do about a row the prune keeps for
+    // another writer (ADR-0031): the first mark it and record their keys, the others leave it as
+    // it is and hold their key back. Every other question is asked of `passes`, both together.
+    let marking = [
         OncePass {
             extension: "docx",
             stale: refresh_docx,
@@ -1847,6 +1926,17 @@ pub fn rebuild_index(
             stale: refresh_pptx,
         },
     ];
+    let holding = [
+        OncePass {
+            extension: "txt",
+            stale: refresh_txt,
+        },
+        OncePass {
+            extension: "md",
+            stale: refresh_md,
+        },
+    ];
+    let passes: Vec<OncePass> = marking.iter().chain(&holding).copied().collect();
     let any_stale = passes.iter().any(|p| p.stale);
 
     // (feature-58) The keys the schema declares are what `document_fields` holds.
@@ -2150,26 +2240,31 @@ pub fn rebuild_index(
     // (feature-62) Which unchanged `.docx` documents the one-time pass re-reads: decided once,
     // after the renames above, since a renamed row is under its new path now.
     // (feature-65) And which unchanged `.pptx` ones, counted apart for their own notice.
-    let mut rereads: HashSet<String> = HashSet::new();
-    let (mut docx_rereads, mut pptx_rereads) = (0_usize, 0_usize);
+    // (feature-70) Kept by path, each with the pass that asked for it. One parser reads an entry,
+    // so at most one pass answers for it.
+    let mut rereads: std::collections::HashMap<String, Reread> = std::collections::HashMap::new();
     for entry in &disk_entries {
-        if rereads_unchanged_docx(refresh_docx, db, registry, entry, &renamed_new_paths)? {
-            rereads.insert(entry.rel.clone());
-            docx_rereads += 1;
-        } else if rereads_unchanged_as(
-            "pptx",
-            refresh_pptx,
-            db,
-            registry,
-            entry,
-            &renamed_new_paths,
-        )? {
-            rereads.insert(entry.rel.clone());
-            pptx_rereads += 1;
+        for pass in &passes {
+            if rereads_unchanged_as(
+                pass.extension,
+                pass.stale,
+                db,
+                registry,
+                entry,
+                &renamed_new_paths,
+            )? {
+                let reread = Reread {
+                    extension: pass.extension,
+                    pieces: estimated_pieces_of(db, &entry.rel, pass.extension)?,
+                };
+                rereads.insert(entry.rel.clone(), reread);
+                break;
+            }
         }
     }
     // Announced before the loop, so a run that takes long re-embedding says why even if it is
-    // stopped: the `.docx` line first, then the `.pptx` one.
+    // stopped: the `.docx` line first, then the `.pptx` one, the `.txt` one and the Markdown one.
+    let (docx_rereads, _) = reread_totals(&rereads, "docx");
     if docx_rereads > 0 {
         let notice = if rows_docx_alone_stale {
             docx_rows_reread_notice(docx_rereads)
@@ -2180,6 +2275,7 @@ pub fn rebuild_index(
         };
         progress.announce(&notice);
     }
+    let (pptx_rereads, _) = reread_totals(&rereads, "pptx");
     if pptx_rereads > 0 {
         let notice = if rows_pptx_alone_stale {
             pptx_rows_reread_notice(pptx_rereads)
@@ -2188,12 +2284,23 @@ pub fn rebuild_index(
         };
         progress.announce(&notice);
     }
+    let (txt_rereads, txt_estimate) = reread_totals(&rereads, "txt");
+    if txt_rereads > 0 {
+        progress.announce(&txt_reread_notice(txt_rereads, txt_estimate));
+    }
+    let (md_rereads, md_estimate) = reread_totals(&rereads, "md");
+    if md_rereads > 0 {
+        progress.announce(&md_reread_notice(md_rereads, md_estimate));
+    }
 
     // (AW-04) Files the endpoint accepted at least one batch of this run, measured on the
     // embedder rather than counted from `Updated`, which a metadata-only update also
     // returns. MCP holds the embedder's lock for the whole run (`server.rs`), so no
     // watcher embed falls in between.
     let embedded_since = EmbeddedBaseline::read(embedder);
+    // (feature-70) How fast the pieces the notices above announced go.
+    let mut pass_rate =
+        progress::PassRate::new(rereads.values().map(|reread| reread.pieces).sum::<usize>());
 
     // Track paths we visit so we can detect deletions later.
     let mut visited_paths: HashSet<String> = HashSet::new();
@@ -2259,8 +2366,17 @@ pub fn rebuild_index(
             Reindex::Force
         } else if renamed_new_paths.contains(&entry.rel) {
             Reindex::Renamed
-        } else if rereads.contains(&entry.rel) {
-            Reindex::Reparse
+        } else if let Some(reread) = rereads.get(&entry.rel) {
+            // (feature-70) A Markdown file read by its pass is not read again for the run's other
+            // one-time checks, so the pass is told which of them the run owes.
+            if reread.extension == "md" {
+                Reindex::ReparseMarkdown {
+                    check_frontmatter: refresh_frontmatter,
+                    refresh_fields,
+                }
+            } else {
+                Reindex::Reparse
+            }
         } else {
             Reindex::Incremental {
                 check_frontmatter: refresh_frontmatter,
@@ -2272,6 +2388,18 @@ pub fn rebuild_index(
         // accepted part of this file first.
         let refused_after_accepting_before = embedder.documents_refused_after_accepting();
         let crossed = crossed_parser_renames.contains(&entry.rel);
+        // (feature-70) Only a document whose pieces were announced is timed. Any other one embedded
+        // in this run, a re-read one with nothing to split included, would count its chunks
+        // against pieces that are still to come.
+        let announced = rereads
+            .get(&entry.rel)
+            .is_some_and(|reread| reread.pieces > 0);
+        let mut time_slice = |pieces: usize, took: Duration| {
+            if let Some(line) = pass_rate.after_slice(pieces, took) {
+                progress.announce(&line);
+            }
+        };
+        let after_slice = announced.then_some(&mut time_slice as &mut dyn FnMut(usize, Duration));
         // (feature-69, kuriya 621) `counts` says how many of an updated document's chunks were
         // embedded and how many reused, from the document's own plan.
         let CountedReindex {
@@ -2297,6 +2425,7 @@ pub fn rebuild_index(
                 },
                 crossed,
                 counts,
+                after_slice,
             )
         })?;
         // (codex P2 round 9 on PR #291) Before the match below decides what this entry counts
@@ -2325,12 +2454,15 @@ pub fn rebuild_index(
         if any_stale {
             let settled = match &single_result {
                 SingleResult::Updated { .. } => true,
-                SingleResult::Unchanged => mode == Reindex::Reparse,
-                SingleResult::Skipped { reason, .. } => {
-                    mode == Reindex::Reparse && *reason == SKIPPED_NO_CHUNKS
+                // (feature-70) The second is the Markdown pass's answer when the chunks match and
+                // the run owed the document its tag or its fields.
+                SingleResult::Unchanged | SingleResult::MetadataRefreshed { .. } => {
+                    mode.is_reparse()
                 }
-                SingleResult::MetadataRefreshed { .. }
-                | SingleResult::Refused
+                SingleResult::Skipped { reason, .. } => {
+                    mode.is_reparse() && *reason == SKIPPED_NO_CHUNKS
+                }
+                SingleResult::Refused
                 | SingleResult::OutsideKnowledgeBaseDeindexed
                 | SingleResult::NothingToIndex { .. } => false,
             };
@@ -2592,7 +2724,8 @@ pub fn rebuild_index(
     // (ADR-0031) The rows the prune kept for another writer were not read by this run, so
     // nothing below that records a run-wide "settled" may count them: the ones a key written at
     // the end would claim are marked for a re-parse there, and the frontmatter policy and
-    // declared-field set wait for a run that keeps none.
+    // declared-field set wait for a run that keeps none. (feature-70) The `.txt` key waits for one
+    // that keeps no `.txt` row, and the Markdown key for one that keeps no Markdown row.
     let kept = pruned.kept;
     // Not through `progress`: a quiet or callback reporter would drop the count.
     if let Some(note) = kept_changed_note(tally.kept_changed) {
@@ -2663,7 +2796,11 @@ pub fn rebuild_index(
     // when a stale pass covers it, and under `--force`, whose keys claim every row, whatever its
     // format (a forced run already marked it in the prune batch that kept it; this writes it
     // again). The mark costs it no more than one more read, and a kept row deleted since is
-    // skipped by the write.
+    // skipped by the write. (feature-70) A kept row of the `.txt` or the Markdown pass is not
+    // marked: its hash is the other writer's and stays that. What keeps an old-rule row from
+    // passing for a settled one is then the format's key itself, which a run that kept such a row
+    // does not record, so the next run makes the pass again; the documents this one settled match
+    // and are not written twice.
     if force || any_stale {
         if any_stale {
             for rel in &skipped_paths {
@@ -2673,10 +2810,24 @@ pub fn rebuild_index(
             }
         }
         for rel in &kept {
-            if force || stale_row(&passes, db, registry, rel)? {
+            if force || stale_row(&marking, db, registry, rel)? {
                 unsettled.insert(rel.clone());
             }
         }
+        // Whether the prune kept a row the parser for `extension` wrote.
+        let kept_rows_of = |extension: &str| -> Result<bool> {
+            for rel in &kept {
+                if indexed_hash_for(db, registry, rel, extension)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        // Asked before the transaction, not inside it. It is a deferred one, and where a deferred
+        // transaction starts with a read, its first write fails at once instead of waiting for
+        // another writer.
+        let record_txt = force || (refresh_txt && !kept_rows_of("txt")?);
+        let record_md = force || (refresh_md && !kept_rows_of("md")?);
         let marked: Vec<&str> = unsettled.iter().map(String::as_str).collect();
         let tx = db.begin_transaction()?;
         db.overwrite_content_hash(&marked, HASH_AWAITING_REPARSE)?;
@@ -2696,8 +2847,17 @@ pub fn rebuild_index(
             // (feature-65) After the `.docx` keys, in the same transaction: a run that fails on
             // a `.docx` key or on this one records no key and no mark (ADR-0029).
             db.write_pptx_table_break_policy(PPTX_TABLE_BREAK_POLICY)?;
-            // (feature-66) Last, in the same transaction (ADR-0030).
+            // (feature-66) After it, in the same transaction (ADR-0030).
             db.write_pptx_table_rows_policy(PPTX_TABLE_ROWS_POLICY)?;
+        }
+        if record_txt {
+            // (feature-70) After the `.pptx` keys, in the same transaction as the marks over the
+            // `.txt` rows this run could not settle.
+            db.write_txt_chunk_policy(TXT_CHUNK_POLICY)?;
+        }
+        if record_md {
+            // (feature-70) After it, in the same transaction, for the same reason.
+            db.write_md_chunk_policy(MD_CHUNK_POLICY)?;
         }
         tx.commit()?;
     }
@@ -2843,9 +3003,9 @@ fn list_skip(ledger: &mut skip::SkipLedger, rel: &str, reason: Option<SkipReason
 /// [`SKIPPED_EMBED_REJECTED`], which parsed the file but wrote nothing from it; this one
 /// counts as read only when the bytes parsed are the bytes the retained row holds.
 ///
-/// (feature-62) Under [`Reindex::Reparse`] it also means the row is gone: the document the old
-/// heading rule split has nothing to index under the new one, and [`index_single_disk_entry`]
-/// drops the row, the way `--force` would leave none.
+/// (feature-62) Under a one-time pass's re-read ([`Reindex::is_reparse`]) it also means the row is
+/// gone: the document the old rule split has nothing to index under the new one, and
+/// [`index_single_disk_entry`] drops the row, the way `--force` would leave none.
 ///
 /// (#543) The watcher names a [`SingleResult::NothingToIndex`] with it as well, so the line for
 /// a file with nothing to embed reads the same whichever result came back.
@@ -2881,8 +3041,8 @@ const SKIPPED_TOO_LARGE: &str = "file too large";
 /// check pending for the next run (codex P2, round 5).
 ///
 /// (feature-62) The one-time pass (ADR-0029) returns it too, and there it means something else:
-/// for a [`Reindex::Reparse`] entry the skip leaves the row unsettled, so the end-of-run step
-/// gives it [`HASH_AWAITING_REPARSE`].
+/// for an entry it re-reads ([`Reindex::is_reparse`]) the skip leaves the row unsettled, so the
+/// end-of-run step gives it [`HASH_AWAITING_REPARSE`].
 ///
 /// (#544, D5) For the destination of a rename that [`rename_crosses_a_parser`],
 /// [`index_single_disk_entry`] returns it before parsing when the second read is not the bytes
@@ -3211,6 +3371,49 @@ pub(crate) const DOCX_TABLE_ROWS_POLICY: &str = "row-spans";
 /// carries its table rows. Absence or another value opens the one-time `.pptx` pass, announced
 /// with [`pptx_rows_reread_notice`] when this is the only stale `.pptx` key (ADR-0030).
 pub(crate) const PPTX_TABLE_ROWS_POLICY: &str = "row-spans";
+
+/// (feature-70) Recorded in `index_meta.txt_chunk_policy` once every `.txt` row of the index has
+/// been settled under the rule that cuts a long text at its paragraphs
+/// ([`crate::parser::text_split`]). Absence, which is every index written while a `.txt` file was
+/// one chunk, or another value opens the one-time `.txt` pass, which re-reads `.txt` rows only and
+/// announces itself with [`txt_reread_notice`] (ADR-0029). The final transaction writes the key
+/// after the `.pptx` ones, unless the prune kept a `.txt` row for another writer: then no key is
+/// written and the next run makes the pass again.
+///
+/// The value stands for everything that decides where a `.txt` file is cut. A change to any of it
+/// needs a new value, or the files cut the old way stay behind the unchanged fast path. All of it
+/// decides where Markdown is cut too, so [`MD_CHUNK_POLICY`] needs a new value with it:
+///
+/// - the length over which a file is cut and the longest piece, one number, which is in the value
+///   ([`crate::parser::text_split::TEXT_PIECE_MAX_CHARS`]);
+/// - how many chunks a file may have ([`crate::parser::code::MAX_CHUNKS_PER_FILE`]) and how the
+///   pieces widen to stay within it ([`crate::parser::text_split::text_budget_for_at_most`]);
+/// - which piece is too thin to stand alone: the quality score and its threshold
+///   ([`crate::quality`]).
+pub(crate) const TXT_CHUNK_POLICY: &str = "paragraphs-1500-widen-pow2";
+
+/// (feature-70) Recorded in `index_meta.md_chunk_policy` once every Markdown row of the index has
+/// been settled under the rule that cuts a section too long for one chunk, and a text with no
+/// section in it, at the paragraphs. Absence, which is every index written while a section was one
+/// chunk at any length, or another value opens the one-time Markdown pass, which re-reads Markdown
+/// rows only and announces itself with [`md_reread_notice`] (ADR-0029). The final transaction
+/// writes the key after [`TXT_CHUNK_POLICY`], unless the prune kept a Markdown row for another
+/// writer: then no key is written and the next run makes the pass again.
+///
+/// A key apart from [`FRONTMATTER_POLICY`], which asks another thing of the same rows. A run that
+/// owes both does both in the one read ([`Reindex::ReparseMarkdown`]).
+///
+/// The value stands for everything that decides where a Markdown file is cut. A change to any of
+/// it needs a new value, or the files cut the old way stay behind the unchanged fast path:
+///
+/// - all that [`TXT_CHUNK_POLICY`] names; the longest piece is in this value as well;
+/// - the longest section that is left whole, which is in the value
+///   ([`crate::parser::markdown::MD_SECTION_SPLIT_CHARS`]);
+/// - the longest heading of a section that is cut
+///   ([`crate::parser::markdown::MD_SPLIT_HEADING_MAX_CHARS`]);
+/// - which line is a heading and so opens a section, and that a section under 50 bytes joins the
+///   one before it: `strip_heading` and `merge_short`, private to [`crate::parser::markdown`].
+pub(crate) const MD_CHUNK_POLICY: &str = "split-sections-over-16384-pieces-1500-widen-pow2";
 
 /// (feature-62 introduced it for the `.docx` pass) The `content_hash` a row of a one-time pass
 /// (ADR-0029) carries when that pass could not settle it: skipped by the scan, failed to parse,

@@ -91,6 +91,9 @@ For the catch-up:
   and not where its cells split.
 - **Revisit when** `.docx` needs a fifth key of this kind, a third format needs a
   catch-up, or a second per-chunk column is needed.
+  *(2026-12-29, v1.25.0)* `.txt` and Markdown needed a catch-up and met this
+  condition; the keys stay per format, for the reasons in
+  [ADR-0033](0033-split-long-text-at-paragraphs.md).
 - **Tests hold it**: `grooveseek/src/parser/docx.rs`, `grooveseek/src/parser/pptx.rs`
   and `grooveseek/src/parser/ooxml.rs` (the spans), `grooveseek/src/parser/mod.rs`
   (`table_rows_fit`, the check a span must pass), `grooveseek/src/db.rs` (the

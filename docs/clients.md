@@ -22,7 +22,7 @@ Add the following to `.mcp.json` in your project root (or the equivalent MCP con
 }
 ```
 
-> **Using a `groove.toml` that sits in the project?** Add `"--config", "/abs/path/to/groove.toml"` to `args`, before `serve`. groove decides from a config's *location* how far to trust it, and a file it merely found has its privileged keys reset — `[parsers]` among them, so a knowledge base of anything but Markdown would be served as if it were Markdown only. The same applies to every other `groove` invocation against that config, `index` most of all. See [Trusted and untrusted config locations](configuration.md#trusted-and-untrusted-config-locations). A config beside the binary, or one `groove service install` placed, is trusted as it is.
+> **Using a `groove.toml` that sits in the project?** Add `"--config", "/abs/path/to/groove.toml"` to `args`, before `serve`. groove decides from a config's *location* how far to trust it, and a file it merely found has its privileged keys reset — `[parsers]` among them, so a knowledge base of anything but Markdown would be served as if it were Markdown only. The same applies to every other `groove` invocation against that config, `index` most of all. See [Trusted and untrusted config locations](configuration.md#trusted-and-untrusted-config-locations). A config beside the binary, or one `groove service install` placed, is trusted as it is; `groove index` does not find the second one by itself, though, so name it with `--config` there.
 
 With a multilingual model and reranker enabled:
 
@@ -112,7 +112,7 @@ If you edit the knowledge base from inside a Claude Code session (or run a skill
 }
 ```
 
-> **If your `groove.toml` sits beside the project rather than beside the binary, name it here too**: `groove --config /abs/path/groove.toml index`. A discovered config has `[parsers]` reset to Markdown alone ([Trusted and untrusted config locations](configuration.md#trusted-and-untrusted-config-locations)), and `groove index` deletes the documents it did not visit — so a hook that rebuilds with the default parser set removes every `.txt`, PDF, Office document and source file already in the index, on the first edit after you upgrade. A config next to the binary, or one `groove service install` placed, is trusted and needs nothing added.
+> **If your `groove.toml` sits beside the project rather than beside the binary, name it here too**: `groove --config /abs/path/groove.toml index`. A discovered config has `[parsers]` reset to Markdown alone ([Trusted and untrusted config locations](configuration.md#trusted-and-untrusted-config-locations)), and `groove index` deletes the documents it did not visit — so a hook that rebuilds with the default parser set removes every `.txt`, PDF, Office document and source file already in the index, on the first edit after you upgrade. A config next to the binary needs nothing added. One `groove service install` placed is trusted too, but `groove index` does not find it by itself, so name it with `--config`.
 
 SHA-256 diffing in `groove index` makes the second-and-later invocations fast (usually sub-second on small KBs). A richer shell script that inspects the tool payload and only rebuilds when the edited file is under `$KB_PATH` ships with the repo: see [`grooveseek/examples/hooks/`](https://github.com/alphabet-h/grooveseek/blob/main/grooveseek/examples/hooks/README.md) — it takes `GROOVE_CONFIG` for exactly this.
 

@@ -18,10 +18,15 @@ reranker = "bge-v2-m3"
 # query, override it with the MCP tool's `rerank` parameter, or by naming
 # `--reranker` on the command line — `--reranker none` opts that query out.
 # Reranking takes time in proportion to the candidates it scores and to their
-# length: about 1.6 s per candidate of 512 tokens on the machine it was
+# length: about 1.6 to 2.5 s per candidate of 512 tokens on the machine it was
 # measured on, and far less for short ones. A search scores `limit * 5`
-# candidates, or 50 if that is more. The model scores at
-# most 16 of them at a time, which bounds the memory it needs.
+# candidates, or 50 if that is more, as far as the index has that many chunks.
+# The model scores at most 16 of them at a time, which bounds the memory it needs.
+# With a very large .txt in the knowledge base the candidates are its pieces, up
+# to 512 tokens each. Over three .txt files of 50 MiB (411 pieces) a search with
+# the default limit took about 110 s on that machine (50 candidates, 3.8 GB of
+# committed memory), and one with `--limit 1000` about 17 minutes (all 411
+# pieces, 4.4 GB).
 rerank_by_default = true
 fastembed_cache_dir = "/home/you/.cache/huggingface/hub"
 
@@ -300,7 +305,7 @@ to the parser; which ones are required depends on `provider`.
 | `dimension` | Integer greater than 0 (openai-compatible only) | none | Required for openai-compatible. |
 | `request_dimensions` | `true`, `false` (openai-compatible only) | `false` | Sends the optional `dimensions` request field when `true`. |
 | `api_key` | String (openai-compatible only) | none | Sent as a bearer token. `GROOVE_EMBEDDING_API_KEY` takes precedence. |
-| `timeout_seconds` | Integer greater than 0 (openai-compatible only) | `60` | HTTP request timeout. |
+| `timeout_seconds` | Integer greater than 0 (openai-compatible only) | `60` | HTTP request timeout. One request carries up to 64 inputs. |
 | `max_input_chars` | Integer greater than 0 (openai-compatible only) | `8000` | Each input is cut to this many characters (not tokens) before it is sent, documents and queries alike. Not part of the index identity: changing it does not re-embed what is already indexed. |
 | `max_retries` | Integer 0-10 (openai-compatible only) | `3` | How many times a batch is sent again after HTTP 429, a 5xx, or a timeout or failed connection before the status line (a 2xx whose body times out counts too). Waits 1 s, 2 s, 4 s ... (capped at 60 s, plus a jitter below a quarter of that wait) or exactly what `Retry-After` asks; a `Retry-After` over 60 s fails at once. `0` sends once. |
 

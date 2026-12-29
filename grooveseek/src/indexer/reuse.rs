@@ -5,6 +5,9 @@
 //! unchanged rows.
 
 use super::*;
+use crate::parser::markdown::{MD_SECTION_SPLIT_CHARS, MD_SPLIT_HEADING_MAX_CHARS};
+use crate::parser::text_split::{TEXT_PIECE_MAX_CHARS, estimated_pieces};
+use std::collections::HashMap;
 
 /// (feature-69) How an updated document's chunks got their vectors: embedded this run, or
 /// reused from the store. The one place these two counts are worked out (AGENTS.md "One
@@ -147,7 +150,7 @@ pub(super) fn plan_vector_reuse(new_inputs: &[String], stored_inputs: &[String])
 /// A changed file whose new chunks match keeps its embeddings and has only its metadata
 /// rewritten ([`index_single_disk_entry`]).
 ///
-/// (feature-62) The one-time pass (ADR-0029, [`Reindex::Reparse`]) asks the same question of
+/// (feature-62) A one-time pass (ADR-0029, [`Reindex::is_reparse`]) asks the same question of
 /// an unchanged document it re-read: matching chunks mean the row already splits the way the
 /// new rule does (AGENTS.md "One question gets one implementation").
 pub(super) fn stored_chunks_match(
@@ -450,10 +453,10 @@ pub(super) fn indexed_hash_for(
 /// and the index holds a `.docx` row for it whose hash is the scan's. A `.docx` whose content
 /// changed is left to the ordinary path, which writes its new hash and metadata.
 ///
-/// The one predicate both the per-document mode and the count in [`docx_reread_notice`] come
-/// from; [`rebuild_index`] asks it once per entry and keeps the answer.
-///
 /// (feature-65) The `.docx` case of [`rereads_unchanged_as`], which every format's pass asks.
+/// (feature-70) [`rebuild_index`] asks that one for each pass in turn, so only the tests still
+/// call this.
+#[cfg(test)]
 pub(super) fn rereads_unchanged_docx(
     refresh_docx: bool,
     db: &Database,
@@ -465,10 +468,13 @@ pub(super) fn rereads_unchanged_docx(
 }
 
 /// (feature-65) Whether the one-time pass of the format whose parser reports `extension`
-/// re-reads `entry` ([`Reindex::Reparse`], ADR-0029): that pass is running (`stale`), the entry
+/// re-reads `entry` ([`Reindex::is_reparse`], ADR-0029): that pass is running (`stale`), the entry
 /// is not already re-read as a rename ([`Reindex::Renamed`], `renamed_new_paths`), and the
 /// index holds a row that
 /// format's parser wrote for it ([`indexed_hash_for`]), whose hash is the scan's.
+///
+/// [`rebuild_index`] asks it once per entry and pass and keeps the answer ([`Reread`]), from
+/// which both the per-document mode and the count in the pass's notice come.
 pub(super) fn rereads_unchanged_as(
     extension: &str,
     stale: bool,
@@ -509,6 +515,88 @@ pub(super) fn stale_row(
         }
     }
     Ok(false)
+}
+
+/// (feature-70) A document a one-time pass re-reads ([`rereads_unchanged_as`]): the
+/// [`OncePass::extension`] of the pass, and how many pieces it is expected to embed for it
+/// ([`estimated_pieces_of`]).
+#[derive(Clone, Copy)]
+pub(super) struct Reread {
+    pub(super) extension: &'static str,
+    pub(super) pieces: usize,
+}
+
+/// (feature-70) What a pass expects to embed: so many pieces, in so many documents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PieceEstimate {
+    pub(super) pieces: usize,
+    pub(super) documents: usize,
+}
+
+/// (feature-70) How many documents the pass for `extension` re-reads, and what it expects to
+/// embed for them. A document with nothing to split is counted in the first only.
+pub(super) fn reread_totals(
+    rereads: &HashMap<String, Reread>,
+    extension: &str,
+) -> (usize, PieceEstimate) {
+    let mut count = 0;
+    let mut estimate = PieceEstimate::default();
+    for reread in rereads.values().filter(|r| r.extension == extension) {
+        count += 1;
+        estimate.pieces += reread.pieces;
+        estimate.documents += usize::from(reread.pieces > 0);
+    }
+    (count, estimate)
+}
+
+/// (feature-70) About how many pieces the pass for `extension` will embed for `rel`, from the
+/// sizes of the chunks the index holds for it; 0 for a document it has nothing to split in, and
+/// for a format whose pass splits nothing.
+///
+/// The file is not read here, so what the parsers ask of its text is asked of the chunks an older
+/// version made of it. A `.txt` that is one chunk is the whole file, and one that is several is in
+/// pieces already. A Markdown document that is one chunk, with neither a heading nor the line of
+/// one ([`crate::db::Database::chunk_sizes_for_path`]), has no sections.
+///
+/// For the notice only, never to decide a write by. It divides the length by the budget, while the
+/// splitter fills a piece with whole paragraphs, so on ordinary text the number is
+///
+/// - too low where the paragraphs do not fill a piece. Paragraphs of 751 characters go one to a
+///   piece, about twice as many pieces as this says;
+/// - too high where the length is just over a multiple of the budget and what is over it is not a
+///   piece. A `.txt` of 1,500 characters and a newline counts as two pieces and stays one.
+///
+/// Apart from that it is
+///
+/// - too high for a Markdown file with text before its first heading and nothing after it but
+///   sections `exclude_headings` leaves out: the index holds no trace of those headings;
+/// - too low for a text that holds a NUL, which SQLite measures only up to the NUL.
+///
+/// It also leaves out every chunk that changes for another reason than its length.
+pub(super) fn estimated_pieces_of(db: &Database, rel: &str, extension: &str) -> Result<usize> {
+    let markdown = match extension {
+        "txt" => false,
+        "md" => true,
+        _ => return Ok(0),
+    };
+    // No threshold is under this, so the size of a chunk within it does not matter.
+    let stored = db.chunk_sizes_for_path(rel, TEXT_PIECE_MAX_CHARS)?;
+    let threshold = match stored.as_slice() {
+        [only] if !markdown || (only.heading_chars.is_none() && !only.heading_line) => {
+            TEXT_PIECE_MAX_CHARS
+        }
+        _ if markdown => MD_SECTION_SPLIT_CHARS,
+        _ => return Ok(0),
+    };
+    let sizes: Vec<usize> = stored
+        .iter()
+        .map(|chunk| match chunk.heading_chars {
+            // Left whole at any length.
+            Some(heading) if heading > MD_SPLIT_HEADING_MAX_CHARS => 0,
+            _ => chunk.chars,
+        })
+        .collect();
+    Ok(estimated_pieces(&sizes, threshold))
 }
 
 /// (feature-62) The line the one-time `.docx` pass writes before the document loop, through
@@ -556,6 +644,24 @@ pub(super) fn pptx_rows_reread_notice(n: usize) -> String {
     )
 }
 
+/// (feature-70) The line the one-time `.txt` pass writes before the document loop, after the
+/// `.docx` and `.pptx` ones, with what it expects to embed. ASCII only, and it opens the same way.
+pub(super) fn txt_reread_notice(n: usize, estimate: PieceEstimate) -> String {
+    let PieceEstimate { pieces, documents } = estimate;
+    format!(
+        "Re-reading {n} unchanged .txt document(s) once: text over {TEXT_PIECE_MAX_CHARS} characters is now split at paragraphs; only documents whose chunks change are re-embedded (at least about {pieces} pieces in {documents} document(s))"
+    )
+}
+
+/// (feature-70) The line the one-time Markdown pass writes before the document loop, after the
+/// `.txt` one, with what it expects to embed. ASCII only, and it opens the same way.
+pub(super) fn md_reread_notice(n: usize, estimate: PieceEstimate) -> String {
+    let PieceEstimate { pieces, documents } = estimate;
+    format!(
+        "Re-reading {n} unchanged .md document(s) once: sections over {MD_SECTION_SPLIT_CHARS} characters, and bodies over {TEXT_PIECE_MAX_CHARS} characters without a heading, are now split at paragraphs; only documents whose chunks change are re-embedded (at least about {pieces} pieces in {documents} document(s))"
+    )
+}
+
 /// How [`index_single_disk_entry`] treats a file whose content hash the index
 /// already holds.
 ///
@@ -588,16 +694,38 @@ pub(super) enum Reindex {
         refresh_fields: bool,
     },
     /// (feature-62) Read and parse a file whose hash matches: the one-time pass (ADR-0029) of
-    /// [`rebuild_index`] ([`DOCX_HEADING_POLICY`], [`PPTX_TABLE_BREAK_POLICY`]). Unlike
+    /// [`rebuild_index`] ([`DOCX_HEADING_POLICY`], [`PPTX_TABLE_BREAK_POLICY`],
+    /// [`TXT_CHUNK_POLICY`]). Unlike
     /// [`Reindex::Incremental`], a matching hash does not return early; unlike
     /// [`Reindex::Force`], chunks that still match the row's are neither re-embedded nor
     /// written. Chunks that differ are written the ordinary way, and no chunks at all drop the
     /// row, since `--force` would leave none.
+    ///
+    /// For a format with no frontmatter. Matching chunks leave the metadata as it is here, so one
+    /// that has a frontmatter is read as [`Reindex::ReparseMarkdown`].
     Reparse,
+    /// (feature-70) [`Reindex::Reparse`] for the one-time Markdown pass ([`MD_CHUNK_POLICY`]),
+    /// which also does what the run's other one-time checks owe the document. The flags are those
+    /// of [`Reindex::Incremental`] and mean the same. The document is not read again for those
+    /// checks, and the run records them as done, so when its chunks match, its tag and its field
+    /// rows are written here ([`SingleResult::MetadataRefreshed`]); the ordinary write of chunks
+    /// that differ holds them anyway.
+    ReparseMarkdown {
+        check_frontmatter: bool,
+        refresh_fields: bool,
+    },
     /// (#543) One file a watcher event names ([`reindex_single_file`]): [`Reindex::Incremental`]
     /// with neither one-time check, except that a file which now yields no chunks loses its row,
     /// as under [`Reindex::Reparse`], and comes back as [`SingleResult::NothingToIndex`]. Without
     /// this, a document emptied in place (or, on macOS, removed and written again, which FSEvents
     /// folds into one change) kept its earlier text's chunks searchable.
     Event,
+}
+
+impl Reindex {
+    /// (feature-70) Whether this is the re-read of a one-time pass (ADR-0029), of whichever
+    /// format: [`Reindex::Reparse`] or [`Reindex::ReparseMarkdown`].
+    pub(super) fn is_reparse(self) -> bool {
+        matches!(self, Reindex::Reparse | Reindex::ReparseMarkdown { .. })
+    }
 }

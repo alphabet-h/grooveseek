@@ -3162,6 +3162,10 @@ mod documented_flags {
                 "repo",
                 "gh attestation verify --repo, in the README's archive note",
             ),
+            (
+                "max-client-batch-size",
+                "text-embeddings-router --max-client-batch-size, in usage.md",
+            ),
         ];
 
         // Which command owns a flag does not matter here; only whether the

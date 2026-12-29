@@ -1,11 +1,15 @@
-//! Plain-text (`.txt`) parser. MVP implementation:
+//! Plain-text (`.txt`) parser:
 //! - No frontmatter concept — title is derived from the filename.
-//! - Single chunk containing the entire (CRLF-normalized, BOM-stripped) body.
-//!   Smart paragraph-based chunking is EXT-4 (Sprint 2).
+//! - A (CRLF-normalized, BOM-stripped) body of at most
+//!   [`crate::parser::text_split::TEXT_PIECE_MAX_CHARS`] characters is one chunk, as it is.
+//!   A longer one is split at its paragraphs ([`crate::parser::text_split`]), into at most
+//!   [`crate::parser::code::MAX_CHUNKS_PER_FILE`] chunks.
 //!
 //! `exclude_headings` is accepted for trait conformance but ignored (`.txt`
 //! has no heading concept).
 
+use super::code::MAX_CHUNKS_PER_FILE;
+use super::text_split::{TEXT_PIECE_MAX_CHARS, split_text, text_budget_for_at_most};
 use super::{Chunk, Frontmatter, ParsedDocument, Parser};
 
 pub struct TxtParser;
@@ -24,23 +28,8 @@ impl Parser for TxtParser {
             ..Frontmatter::default()
         };
 
-        // MVP: single chunk. EXT-4 will break on paragraph boundaries.
-        // Empty body → no chunks (indexer skips files with no chunks).
         let context = super::build_context(&[frontmatter.title.as_deref().unwrap_or("")]);
-        let chunks = if body.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![Chunk {
-                index: 0,
-                heading: None,
-                level: None,
-                content: body,
-                context,
-                line_range: None,
-                symbol_kind: None,
-                table_rows: None,
-            }]
-        };
+        let chunks = chunk_body(body, context);
 
         ParsedDocument {
             frontmatter,
@@ -49,6 +38,43 @@ impl Parser for TxtParser {
             frontmatter_error: None,
         }
     }
+}
+
+/// The chunks of a normalized body, all under the same `context`. An empty body has none (the
+/// indexer skips files with no chunks).
+///
+/// Takes the body by value so that it does not outlive the chunks made of it: a body left whole
+/// moves into its chunk, and one that was split is gone before the caller copies the raw text.
+fn chunk_body(body: String, context: Option<String>) -> Vec<Chunk> {
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    let chunk = |index, content, context| Chunk {
+        index,
+        heading: None,
+        level: None,
+        content,
+        context,
+        line_range: None,
+        symbol_kind: None,
+        table_rows: None,
+    };
+    let weight = body.chars().count();
+    // Before the split the body is the file's one chunk, and one leaves room for a budget.
+    let Some(budget) =
+        text_budget_for_at_most(weight, TEXT_PIECE_MAX_CHARS, MAX_CHUNKS_PER_FILE, 1)
+    else {
+        return vec![chunk(0, body, context)];
+    };
+    let pieces = split_text(&body, budget);
+    if pieces.first() == Some(&(0..body.len())) {
+        return vec![chunk(0, body, context)];
+    }
+    pieces
+        .into_iter()
+        .enumerate()
+        .map(|(index, piece)| chunk(index, body[piece].to_string(), context.clone()))
+        .collect()
 }
 
 /// Strip BOM and normalize CRLF/CR → LF. Keeps trailing whitespace trimming
@@ -234,5 +260,80 @@ mod tests {
         let p = TxtParser;
         let doc = p.parse("Hello world.\nSecond line.\n", "notes/hello.txt", &[]);
         assert_eq!(doc.chunks[0].context.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_txt_of_1500_characters_is_one_chunk_as_it_is() {
+        let body = format!("  {}\n", "あ".repeat(1497));
+        assert_eq!(body.chars().count(), 1500);
+        let doc = TxtParser.parse(&body, "notes/hello.txt", &[]);
+        assert_eq!(doc.chunks.len(), 1);
+        // The blanks at both ends included.
+        assert_eq!(doc.chunks[0].content, body);
+    }
+
+    #[test]
+    fn a_txt_of_1501_characters_is_two_chunks() {
+        let body = format!("{}\n\n{}", "あ".repeat(700), "い".repeat(799));
+        assert_eq!(body.chars().count(), 1501);
+        let doc = TxtParser.parse(&body, "notes/hello.txt", &[]);
+        let contents: Vec<&str> = doc.chunks.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(contents, ["あ".repeat(700), "い".repeat(799)]);
+        for (i, chunk) in doc.chunks.iter().enumerate() {
+            assert_eq!(chunk.index, i);
+            assert_eq!(chunk.context.as_deref(), Some("hello"), "chunk {i}");
+            assert_eq!((&chunk.heading, chunk.level), (&None, None), "chunk {i}");
+            assert_eq!(chunk.line_range, None, "chunk {i}");
+            assert_eq!(chunk.symbol_kind, None, "chunk {i}");
+            assert_eq!(chunk.table_rows, None, "chunk {i}");
+        }
+        assert_eq!(doc.raw_content, body);
+    }
+
+    #[test]
+    fn a_txt_line_of_1501_characters_stays_one_chunk() {
+        // The one character left over is not worth a chunk of its own.
+        let body = "a".repeat(1501);
+        let doc = TxtParser.parse(&body, "notes/hello.txt", &[]);
+        assert_eq!(doc.chunks.len(), 1);
+        assert_eq!(doc.chunks[0].content, body);
+    }
+
+    #[test]
+    fn bom_crlf_and_ideographic_blank_lines_split_like_plain_lf() {
+        let (first, second) = ("あ".repeat(900), "い".repeat(900));
+        let chunks = |raw: &str| -> Vec<(usize, String, Option<String>)> {
+            TxtParser
+                .parse(raw, "notes/hello.txt", &[])
+                .chunks
+                .into_iter()
+                .map(|c| (c.index, c.content, c.context))
+                .collect()
+        };
+        let notepad = chunks(&format!("\u{feff}{first}\r\n\u{3000}\r\n{second}"));
+        assert_eq!(notepad, chunks(&format!("{first}\n\u{3000}\n{second}")));
+        assert_eq!(notepad.len(), 2);
+    }
+
+    #[test]
+    fn a_txt_of_blanks_has_no_chunks() {
+        let doc = TxtParser.parse(&" ".repeat(2000), "notes/hello.txt", &[]);
+        assert!(doc.chunks.is_empty());
+    }
+
+    #[test]
+    fn a_txt_too_long_for_512_chunks_is_cut_into_wider_ones() {
+        // Pieces of 6000 characters. At 1500 there would be 667 of them.
+        let doc = TxtParser.parse(&"a".repeat(1_000_000), "notes/hello.txt", &[]);
+        assert_eq!(doc.chunks.len(), 167);
+    }
+
+    #[test]
+    #[ignore = "one line of 50 MiB; no model, but several copies of it in memory"]
+    fn a_50_mib_line_yields_at_most_512_chunks() {
+        let doc = TxtParser.parse(&"a".repeat(52_428_800), "notes/hello.txt", &[]);
+        assert_eq!(doc.chunks.len(), 137); // budget 384,000
+        let kept: usize = doc.chunks.iter().map(|c| c.content.chars().count()).sum();
+        assert_eq!(kept, 52_428_800);
     }
 }

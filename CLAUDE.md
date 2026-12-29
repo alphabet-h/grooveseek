@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## プロジェクト概要
 
-Markdown / プレーンテキスト / PDF / Office 文書**およびソースコード**のナレッジベースに対するセマンティック検索を提供する MCP (Model Context Protocol) サーバ。YAML frontmatter 付きの Markdown (および opt-in で `.txt` / `.pdf` / `.docx` / `.xlsx` / `.pptx`) を見出し (シート / スライド / ページ) 単位で、ソースコード (opt-in で `.rs`、plugin を置けば `.py` / `.php`) を**定義**単位でチャンク化し、選択可能な埋め込みモデル (BGE-small-en-v1.5 / BGE-M3) でベクトル化。sqlite-vec のベクトル検索と FTS5 全文検索を Reciprocal Rank Fusion で融合し、任意で cross-encoder reranker を適用する。stdio または Streamable HTTP トランスポートで Claude Code / Cursor 等の MCP クライアントに接続する。
+Markdown / プレーンテキスト / PDF / Office 文書**およびソースコード**のナレッジベースに対するセマンティック検索を提供する MCP (Model Context Protocol) サーバ。YAML frontmatter 付きの Markdown (および opt-in で `.txt` / `.pdf` / `.docx` / `.xlsx` / `.pptx`) を見出し (シート / スライド / ページ) 単位で (プレーンテキスト、`##` / `###` の無い Markdown、16,384 字を超える Markdown の節は**段落**で分ける)、ソースコード (opt-in で `.rs`、plugin を置けば `.py` / `.php`) を**定義**単位でチャンク化し、選択可能な埋め込みモデル (BGE-small-en-v1.5 / BGE-M3) でベクトル化。sqlite-vec のベクトル検索と FTS5 全文検索を Reciprocal Rank Fusion で融合し、任意で cross-encoder reranker を適用する。stdio または Streamable HTTP トランスポートで Claude Code / Cursor 等の MCP クライアントに接続する。
 
 **Cargo workspace 構成**: 本体は `grooveseek/` (lib + bin `groove`)。`crates/` に
 `groove-grammar-abi` (tree-sitter grammar を受け渡す契約)、`groove-grammar-python` / `groove-grammar-php`

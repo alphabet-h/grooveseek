@@ -84,6 +84,7 @@ Architecture Decision Record — 何を選び、どの代替案を退け、そ�
 | 30. 表の行の位置は chunk ごとの NULL 可の列に持ち、追いつきは形式ごとの key で行う | [en](decisions/0030-mark-table-rows-per-chunk.md) | [ja](decisions/0030-mark-table-rows-per-chunk.ja.md) |
 | 31. 1 つの索引に書く process は OS の lock で 1 つに限る | [en](decisions/0031-one-writer-per-index-by-an-os-lock.md) | [ja](decisions/0031-one-writer-per-index-by-an-os-lock.ja.md) |
 | 32. 索引に入らなかったファイルごとに理由を返し、件数は一覧から導く | [en](decisions/0032-report-why-each-file-was-not-indexed.md) | [ja](decisions/0032-report-why-each-file-was-not-indexed.ja.md) |
+| 33. 長いテキストと巨大な Markdown の節を段落で分け、chunk 数の上限は幅を広げて守る | [en](decisions/0033-split-long-text-at-paragraphs.md) | [ja](decisions/0033-split-long-text-at-paragraphs.ja.md) |
 
 ADR-0003 のファイル名は今も `kb-mcpignore` のままです。そこで説明されているファイルは
 現在 `.grooveignore` ですが、**ADR は merge 後に編集しません**。2026-08-17 より前の

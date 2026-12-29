@@ -62,6 +62,8 @@ ADR-0028 が `.docx` で解いたのと同じ問題で、ADR-0028 の見直し�
   または 3 つ目の形式に追いつきが要る時。
   *(2026-10-17, v1.20.0)* `.docx` に 4 本目の key が要り、この条件に当たった。形式ごとの key を
   維持した理由は [ADR-0030](0030-mark-table-rows-per-chunk.ja.md)。
+  *(2026-12-29, v1.25.0)* `.txt` と Markdown に追いつきが要り、この条件に当たった。形式ごとの
+  key を維持した理由は [ADR-0033](0033-split-long-text-at-paragraphs.ja.md)。
 - **test が守る場所**: `grooveseek/src/indexer.rs` (述語と告知)、`grooveseek/src/db.rs` (key)、
   `grooveseek/tests/index_pptx_table_policy.rs` (run、形式をまたぐ場合、書き込みの失敗、callback、
   watcher)。

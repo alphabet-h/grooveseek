@@ -21,6 +21,7 @@ mod panic_guard;
 pub mod pdf;
 pub mod pptx;
 pub mod registry;
+pub(crate) mod text_split;
 pub mod txt;
 pub mod xlsx;
 
