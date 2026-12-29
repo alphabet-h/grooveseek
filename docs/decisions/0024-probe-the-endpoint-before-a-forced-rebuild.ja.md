@@ -110,6 +110,9 @@ ADR-0022 は **GrooveSeek は endpoint を probe しない** と決めた。理�
   既に決めた先だけ。
 - **エラーは索引作成が出すものと同じ**。probe は同じコードを通るので。1 件なら受け、
   64 件のバッチは断るサーバは捕まえない。probe は負荷試験を兼ねようとはしない。
+  *(2026-12-30、v1.25.0)* probe は今もそういうサーバを捕まえないが、再構築はそのファイルを索引する
+  ようになった: 入力が 2 つ以上の request が断られたら、半分に切って送り直す
+  ([ADR-0034](0034-split-refused-embedding-requests.ja.md))。
 - **test が保つ** (`grooveseek/tests/openai_compatible_provider.rs`):
   `index_force_against_a_401_endpoint_leaves_the_existing_index_intact`、
   `index_force_against_a_failing_endpoint_leaves_the_existing_index_intact`

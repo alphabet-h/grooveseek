@@ -70,8 +70,9 @@ role, and the shared `model` fills whichever role is left unset — so one
 work. `dimension` is mandatory:
 groove uses it to open or validate the vector index before constructing the
 HTTP provider, then rejects any response whose vectors have a different size.
-Requests are sent in batches of at most 64 inputs. Groove does not probe the
-endpoint to open, validate or serve an index; the reasoning is in
+One request carries at most 64 inputs, or fewer if the endpoint does not take
+that many (v1.25.0+, see **When the endpoint refuses or fails** below). Groove
+does not probe the endpoint to open, validate or serve an index; the reasoning is in
 [ADR-0022](decisions/0022-embedding-provider-boundary.md). The one exception
 is a forced rebuild: `groove index --force` and the MCP tool `rebuild_index`
 with `force: true` first embed one fixed text, `GrooveSeek endpoint probe`
@@ -98,38 +99,60 @@ FastEmbed alone: groove refuses a config that sets it together with
 FastEmbed (the default provider) it and `[embedding].model` name the same
 thing, so a config that sets both is refused as well: keep one.
 
-**When the endpoint refuses or fails.** A file whose input the endpoint refuses
-with HTTP 400, 413 or 422 is skipped on its own: `groove index` prints
+**When the endpoint refuses or fails.** HTTP 400, 413 and 422 mean that the
+endpoint refuses what a request holds. If that was two or more inputs, groove
+cuts the request in half, sends the halves, and cuts again what is refused
+again (v1.25.0+). So a server that takes fewer than 64 inputs per request needs
+no setting; Hugging Face Text Embeddings Inference takes 32 by default. When
+all parts of the request have been accepted, groove prints one line to stderr
+(under `--quiet` too), for example
+`The embedding endpoint refused a request of 64 inputs and accepted 32; sending at most 32 per request from now on`,
+and keeps to that size until the process ends. The size never goes back up:
+restart `groove serve` after you have raised the server's limit. While the
+endpoint has accepted nothing at all, a refused request is followed by its first
+input alone, and if that is refused too, groove gives up on the file. The
+reasons are in [ADR-0034](decisions/0034-split-refused-embedding-requests.md).
+
+A file is skipped when the endpoint refuses one of its inputs sent alone
+(before v1.25.0: when it refused any request of the file). `groove index` prints
 `warning: <file>: embedding endpoint rejected the input (HTTP <status>); skipped, the index keeps what it had for this file`,
 counts it under `skipped`, keeps the row it already had, and goes on. A file
 with no row yet is named with `skipped, this file is not in the index`
 instead. **Under `--force`** (and MCP `rebuild_index {force: true}`) every
 file is in that position, because the rebuild empties the index first: one
 refused file makes the run exit non-zero (MCP: an `error` beside the counts)
-after every other file was indexed and the run finished. If the
-run had a file refused before any batch of it was accepted, and the endpoint
-accepted no batch at all,
-it still finishes (deletions included)
-and then exits non-zero: that pattern points at `model` / `document_model` or
-`endpoint`, not at the files. MCP `rebuild_index` answers the same run with an
-`error`. HTTP 429 and 5xx are retried (`max_retries`); 401, 403 and other 4xx
-stop the run at once. Before a status line arrives, a timeout or a failed
-connection is retried and any other transport error stops the run; once a
-status line has arrived it decides, and a body that stalls or breaks off never
-changes that (a 2xx whose body times out is retried). While a daemon
-retries it holds the embedder, so searches wait with it; set `max_retries = 0`
-where that matters. Inputs are cut to `max_input_chars` characters first.
-Japanese text can take more than one token per character, so a server with an
-8192-token limit may still refuse 8000 characters; lower `max_input_chars` if
-the warnings name many files. If they name long files only, the server may take
-fewer inputs per request than groove sends. Lowering `max_input_chars` does not
-help then: see **Cost with an OpenAI-compatible endpoint** under
-[Updating an existing index](#updating-an-existing-index-to-paragraph-splitting-v1250).
-A refused Markdown file also counts as not
-read when the keys `groove-schema.toml` declares have changed, so while the
-endpoint keeps refusing it the new declared-field set is not recorded, and
-search refuses `fields` / `fields_not` filters until the file is fixed,
-`max_input_chars` is lowered, or `groove index --force` is run. The details are in
+after every other file was indexed and the run finished.
+
+If the endpoint refused a file and accepted no input of any file in the run, the
+run still finishes (deletions included) and then exits non-zero: that pattern
+points at `model` / `document_model` or `endpoint`, not at the files. MCP
+`rebuild_index` answers the same run with an `error`. Inputs are sent in order,
+so a run whose only changed file has one refused input exits 0 with the warning
+if other inputs of the file were sent before it, and non-zero if it was the
+first one.
+
+HTTP 429 and 5xx are retried (`max_retries`); 401, 403 and other 4xx stop the
+run at once. A server that answers a request of too many inputs with one of
+these is not sent smaller requests; raise its limit. Before a status line
+arrives, a timeout or a failed connection is retried and any other transport
+error stops the run; once a status line has arrived it decides, and a body that
+stalls or breaks off never changes that (a 2xx whose body times out is retried).
+A request that times out is not cut either. If the last attempt at a request of
+two or more inputs times out, the error says how many it held and names
+`[embedding] timeout_seconds` (v1.25.0+): raise it if the server is slow. While
+a daemon retries it holds the embedder, so searches wait with it; set
+`max_retries = 0` where that matters.
+
+Inputs are cut to `max_input_chars` characters first. Japanese text can take
+more than one token per character, so a server with an 8192-token limit may
+still refuse 8000 characters; lower `max_input_chars` if the warnings name many
+files. A refused file is sent again on every run, the inputs the endpoint
+accepts included, and a paid endpoint charges for those each time. A refused
+Markdown file also counts as not read when the keys `groove-schema.toml`
+declares have changed, so while the endpoint keeps refusing it the new
+declared-field set is not recorded, and search refuses `fields` / `fields_not`
+filters until the file is fixed, `max_input_chars` is lowered, or
+`groove index --force` is run. The details are in
 [ADR-0025](decisions/0025-skip-rejected-inputs-and-retry-transient-embedding-failures.md).
 
 `--force` is also the repair for a `.groove.db` that cannot be opened as a database — a truncated write or a process killed mid-migration is enough. Any command that opens the file then fails with a message naming the file (it lives in the **parent** of `--kb-path`) and the two ways out: delete it and run `groove index`, or run `groove index --force`, which replaces the file and its `-wal` / `-shm` sidecars and rebuilds from scratch. The index is entirely derived from the corpus, so nothing is lost. Without `--force` the file is never touched.
@@ -146,9 +169,9 @@ groove index --kb-path ./big-kb --quiet         # silent except for start / done
 groove index --kb-path ./big-kb --progress      # bar in TTY, periodic lines in pipe
 ```
 
-The `Done in` line counts what the run did: `updated` (files whose content changed and were rewritten), `renamed`, `deleted`, `skipped` (present on disk but not indexed — unreadable, over the size cap, empty, a hard link, or a name the index cannot hold), and `frontmatter unparsed` (v1.7.0+). That last one counts Markdown files whose YAML frontmatter did not parse this run: each is named in a `warning:` line above, indexed with empty `title` / `date` / `topic`, and tagged `frontmatter:unparsed` so `--tag-any frontmatter:unparsed` lists them. A frontmatter-only stub is skipped for having no content and still counted, since it was still named. A file that has not changed since it was last indexed is not re-parsed and so is not re-counted; `--force` re-parses everything. The exception is the first run of v1.7.0 or later over an index written by a version before v1.7.0: it re-reads the frontmatter of every unchanged Markdown file once, tags and counts what it finds without re-embedding anything, and says so (`Tagged N unchanged Markdown document(s) ...`); later runs take the fast path again. The one-time Markdown re-read of v1.25.0 ([below](#updating-an-existing-index-to-paragraph-splitting-v1250)) parses unchanged files too. On an index whose frontmatter was already checked, it names a broken one in a `warning:` line again, but counts it only if the chunks of the file change or the file is skipped. With `[index].fail_on_frontmatter_error = true` in `groove.toml` the run finishes, prints the summary, and then exits 1 when that count is non-zero. Hard links and names the index cannot hold are counted under `skipped` from v1.24.0; when the line ends with `, M not indexed (a name get_document cannot take, ...)`, that M is part of the `skipped` count, not added to it as before (the wording of the line did not change). A directory left out for its name counts as one, whether or not it held a file the index would have read. A library caller gets each skipped file with its reason in `IndexResult::skipped_files` ([ADR-0032](decisions/0032-report-why-each-file-was-not-indexed.md)). When a run embeds or reuses any chunk, the line ends its chunk count with `(this run: N embedded, M reused)` (v1.21.0+). The leading count is the whole index; the parenthesis is this run: the chunks sent to the embedding model, and the ones whose embedding input (the chunk text, with its breadcrumb under `[contextual]`) was the same as before and kept their stored vector instead. `--force` recomputes every vector. A run in which the endpoint refused a file's input while every other changed document was served from stored vectors embedded nothing, so it exits non-zero like a run whose every input was refused.
+The `Done in` line counts what the run did: `updated` (files whose content changed and were rewritten), `renamed`, `deleted`, `skipped` (present on disk but not indexed — unreadable, over the size cap, empty, a hard link, or a name the index cannot hold), and `frontmatter unparsed` (v1.7.0+). That last one counts Markdown files whose YAML frontmatter did not parse this run: each is named in a `warning:` line above, indexed with empty `title` / `date` / `topic`, and tagged `frontmatter:unparsed` so `--tag-any frontmatter:unparsed` lists them. A frontmatter-only stub is skipped for having no content and still counted, since it was still named. A file that has not changed since it was last indexed is not re-parsed and so is not re-counted; `--force` re-parses everything. The exception is the first run of v1.7.0 or later over an index written by a version before v1.7.0: it re-reads the frontmatter of every unchanged Markdown file once, tags and counts what it finds without re-embedding anything, and says so (`Tagged N unchanged Markdown document(s) ...`); later runs take the fast path again. The one-time Markdown re-read of v1.25.0 ([below](#updating-an-existing-index-to-paragraph-splitting-v1250)) parses unchanged files too. On an index whose frontmatter was already checked, it names a broken one in a `warning:` line again, but counts it only if the chunks of the file change or the file is skipped. With `[index].fail_on_frontmatter_error = true` in `groove.toml` the run finishes, prints the summary, and then exits 1 when that count is non-zero. Hard links and names the index cannot hold are counted under `skipped` from v1.24.0; when the line ends with `, M not indexed (a name get_document cannot take, ...)`, that M is part of the `skipped` count, not added to it as before (the wording of the line did not change). A directory left out for its name counts as one, whether or not it held a file the index would have read. A library caller gets each skipped file with its reason in `IndexResult::skipped_files` ([ADR-0032](decisions/0032-report-why-each-file-was-not-indexed.md)). When a run embeds or reuses any chunk, the line ends its chunk count with `(this run: N embedded, M reused)` (v1.21.0+). The leading count is the whole index; the parenthesis is this run: the chunks sent to the embedding model, and the ones whose embedding input (the chunk text, with its breadcrumb under `[contextual]`) was the same as before and kept their stored vector instead. `--force` recomputes every vector. A run in which the endpoint refused the first input it was sent of a file, while every other changed document was served from stored vectors, embedded nothing, so it exits non-zero like a run whose every input was refused.
 
-The first `groove index` or `rebuild_index` of a version that changes how `.docx` files are split (reading headings from `word/styles.xml`, folding a heading with no body text into the next section, or writing each table row as one line) re-reads every unchanged `.docx` once. A version that changes how `.pptx` slides are read (v1.19.0: each table row as one line, line breaks kept) re-reads every unchanged `.pptx` once the same way, with a notice of its own (`Re-reading N unchanged .pptx document(s) once: table rows are now one line each, cells separated by tabs, and line breaks are kept; ...`), printed after the `.docx` one when both run; each format's re-read reads only its own files. The `.docx` notice reads `table rows are now one line each, cells separated by tabs` when the table change is the only one it catches up with, and `headings now come from word/styles.xml` otherwise. v1.20.0 also records where each table row sits in a `.docx` and `.pptx` chunk: when that record is the only thing a format catches up with, its notice reads `table rows are now marked in each chunk` instead (`Re-reading N unchanged .docx document(s) once: table rows are now marked in each chunk; ...`, and the same for `.pptx`), and the run re-reads every unchanged `.docx` and `.pptx` once and writes only that record, re-embedding nothing and counting nothing as `updated`. A document whose sections change is re-embedded and counted under `updated`; one that splits as before is left as it is; one the new reading leaves with nothing to index (for example a `.docx` or Markdown file, when `exclude_headings` now covers every section) is removed from the index and counted under `skipped`, the way an empty file is. `groove index` says so before the documents are processed (`Re-reading N unchanged .docx document(s) once: ...`) unless `--quiet` is given; MCP `rebuild_index` runs quietly, so there the re-split documents show only in `updated`. A `.docx`, `.pptx`, `.txt` or Markdown file that such a run cannot read, over a size cap or failing to parse, is tried again on every later run until it can be, the way a changed file that fails to parse already is, so its `Skipping ...` line repeats; later runs otherwise take the fast path again. A re-split document of any of these formats that the embedding endpoint refuses is retried the same way on later runs, and a run that embeds nothing else then exits non-zero, as it already does for a changed file (see [External OpenAI-compatible embeddings](#external-openai-compatible-embeddings)). **If you run `groove serve`, stop it, run `groove index` once with the new version and let it finish, then start `groove serve` on the new version and call its `rebuild_index` once** (the [steps below](#updating-an-existing-index-to-paragraph-splitting-v1250) are the same for every format): the file watcher re-reads only files that change, so until that run unchanged `.docx` and `.pptx` files keep the chunks the previous version cut, and a daemon still on the previous version would write edited `.docx` and `.pptx` files the old way after the re-read, which only `--force` undoes. A daemon still on v1.19.0 or earlier writes edited `.docx` and `.pptx` files without their table rows after the v1.20.0 re-read, and they stay without them until the next edit or `--force`.
+The first `groove index` or `rebuild_index` of a version that changes how `.docx` files are split (reading headings from `word/styles.xml`, folding a heading with no body text into the next section, or writing each table row as one line) re-reads every unchanged `.docx` once. A version that changes how `.pptx` slides are read (v1.19.0: each table row as one line, line breaks kept) re-reads every unchanged `.pptx` once the same way, with a notice of its own (`Re-reading N unchanged .pptx document(s) once: table rows are now one line each, cells separated by tabs, and line breaks are kept; ...`), printed after the `.docx` one when both run; each format's re-read reads only its own files. The `.docx` notice reads `table rows are now one line each, cells separated by tabs` when the table change is the only one it catches up with, and `headings now come from word/styles.xml` otherwise. v1.20.0 also records where each table row sits in a `.docx` and `.pptx` chunk: when that record is the only thing a format catches up with, its notice reads `table rows are now marked in each chunk` instead (`Re-reading N unchanged .docx document(s) once: table rows are now marked in each chunk; ...`, and the same for `.pptx`), and the run re-reads every unchanged `.docx` and `.pptx` once and writes only that record, re-embedding nothing and counting nothing as `updated`. A document whose sections change is re-embedded and counted under `updated`; one that splits as before is left as it is; one the new reading leaves with nothing to index (for example a `.docx` or Markdown file, when `exclude_headings` now covers every section) is removed from the index and counted under `skipped`, the way an empty file is. `groove index` says so before the documents are processed (`Re-reading N unchanged .docx document(s) once: ...`) unless `--quiet` is given; MCP `rebuild_index` runs quietly, so there the re-split documents show only in `updated`. A `.docx`, `.pptx`, `.txt` or Markdown file that such a run cannot read, over a size cap or failing to parse, is tried again on every later run until it can be, the way a changed file that fails to parse already is, so its `Skipping ...` line repeats; later runs otherwise take the fast path again. A re-split document of any of these formats that the embedding endpoint refuses is retried the same way on later runs, and a run in which the endpoint accepts no input then exits non-zero, as it already does for a changed file (see [External OpenAI-compatible embeddings](#external-openai-compatible-embeddings)). **If you run `groove serve`, stop it, run `groove index` once with the new version and let it finish, then start `groove serve` on the new version and call its `rebuild_index` once** (the [steps below](#updating-an-existing-index-to-paragraph-splitting-v1250) are the same for every format): the file watcher re-reads only files that change, so until that run unchanged `.docx` and `.pptx` files keep the chunks the previous version cut, and a daemon still on the previous version would write edited `.docx` and `.pptx` files the old way after the re-read, which only `--force` undoes. A daemon still on v1.19.0 or earlier writes edited `.docx` and `.pptx` files without their table rows after the v1.20.0 re-read, and they stay without them until the next edit or `--force`.
 
 ### Updating an existing index to paragraph splitting (v1.25.0+)
 
@@ -199,10 +222,11 @@ The time per piece varies by an order of magnitude with the model, the machine a
 
 **What the run prints.** Before it processes the documents, `groove index` prints one line for each format it re-reads: `Re-reading N unchanged .txt document(s) once: ... (at least about P pieces in M document(s))`, and one of the same form for `.md`. Take the number of pieces as a rough guide in spite of the words `at least`. It is worked out from the stored lengths: a text whose paragraphs are a little over half a piece long (about 750 characters) can make about twice as many pieces, and a file just over 1,500 characters may be counted one piece too high. Once the first few batches are embedded, one more line gives a time, for example `Re-embedding about 1440 pieces: estimated 22 min at the current rate`. It covers the whole re-read, the pieces already done included; it is not the time left. In the runs behind the table above it was about 0.8 to 0.9 times the real time. For text with paragraphs of about 750 characters it is too short, because the number of pieces it goes by is too low: about 0.7 times the real time with BGE-small, and about 0.4 to 0.6 times with BGE-M3. A run with few pieces ends without this line. Under `--quiet`, in MCP `rebuild_index`, and for a library caller with a progress callback, none of these lines appear.
 
-**Cost with an OpenAI-compatible endpoint.** Every piece is sent to the endpoint. A `.txt` file over 1,500 characters used to be one input, cut to `max_input_chars`; now it is one input per piece. The run therefore sends more requests, and a paid endpoint charges for more tokens. One request carries up to 64 pieces of a file, so check two things before the run:
+**Cost with an OpenAI-compatible endpoint.** Every piece is sent to the endpoint. A `.txt` file over 1,500 characters used to be one input, cut to `max_input_chars`; now it is one input per piece. The run therefore sends more requests, and a paid endpoint charges for more tokens. One request carries up to 64 pieces of a file.
 
-- **How many inputs your server takes in one request.** If it is fewer than 64, a file with more pieces than that is refused whole: Hugging Face Text Embeddings Inference takes 32 by default and answers HTTP 422. Lowering `max_input_chars` does not help. Raise the server's limit to 64 (`--max-client-batch-size 64` there). Until the server accepts it, a refused file keeps the chunk it had in the index. Do not rename or move the file in that time: groove would take it for a deleted file and a new one, and the old chunk would go.
-- **How long your server needs for 64 pieces.** If that can be more than `timeout_seconds` (60 by default), raise `timeout_seconds`. Otherwise, after the retries, the run stops at that file, and stops there again next time.
+- **Before the run, check how long your server needs for 64 pieces.** If that can be more than `timeout_seconds` (60 by default), raise `timeout_seconds`. Otherwise, after the retries, the run stops at that file, and stops there again next time.
+- **A server that takes fewer than 64 inputs in one request needs no setting.** groove sends smaller requests once the server has refused one ([how](#external-openai-compatible-embeddings)). Hugging Face Text Embeddings Inference takes 32 by default; starting it with `--max-client-batch-size 64` saves the request that is refused first in each run.
+- **A file with a piece the server refuses on its own**, for example because the piece is over the server's token limit, keeps the chunk it had in the index. Do not rename or move the file until the server accepts it: groove would take it for a deleted file and a new one, and the old chunk would go.
 
 **If you go back to an earlier version** and it writes to the index, run `groove index --force` once when you return to v1.25.0 or later. The earlier version splits files the old way, and it does not clear the record that the re-read is done, not even with its own `--force`.
 

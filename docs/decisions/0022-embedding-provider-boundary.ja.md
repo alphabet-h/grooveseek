@@ -113,6 +113,9 @@ vendor 非依存のクライアントとする。**
   `document_model` で、query は `query_model` で、最大 64 件ずつ送る
   (`OPENAI_COMPATIBLE_BATCH_SIZE`)。`dimensions` は `request_dimensions = true` の
   ときだけ送る — 受け付けないサーバがあるからである。redirect は追わない
+  *(2026-12-30、v1.25.0)* 1 つの request が運ぶのは今も最大 64 件。入力が 2 つ以上の request を
+  断った endpoint には、その後もっと小さい request を送る
+  ([ADR-0034](0034-split-refused-embedding-requests.ja.md))。
 - **索引は、そのベクトルについて GrooveSeek が知りうるもので識別する**。
   identity は provider の種類・document alias・query alias・宣言した次元であり、
   `openai-compatible:{document_model}|{query_model}:{12 桁の hex}` と綴る。
