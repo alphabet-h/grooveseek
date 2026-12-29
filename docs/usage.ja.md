@@ -145,7 +145,7 @@ v1.25.0 は長いテキストを段落で分ける ([behavior.ja.md](behavior.ja
 
 1. この索引を使う `groove serve` をすべて止める。service や常駐の daemon だけでなく、MCP クライアントが起動した stdio の server も止める (そのクライアントの session を閉じる)。編集 hook や定期実行のように `groove index` を自動で打つものも止めておく。そのままだと、次に動いた時にこの長い run が始まる。
 2. 新しい版の `groove index` を、**server と同じ `groove.toml` を付けて**コマンドラインから打ち、終わるまで待つ: `groove --config /path/to/groove.toml index`。`groove service install` で入れた service は、自分で `--config` を打っていなくてもそういうファイルを読んでいて、`groove index` はそれを自分では見つけない。server に `--kb-path` や `--model` を渡しているなら、それも付ける。
-3. 新しい版の `groove serve` を起動し、止めておいたものを戻す。
+3. 新しい版の `groove serve` を起動し、止めておいたものを戻す。新しい `groove` を前と違う場所に置いたなら、service を起動すると旧い方が動く。代わりに、install の時の `groove service install` のコマンドを、新しい `groove` で `--force` を足して打ち直す。
 
 | OS | service を止める (手順 1) | service の `groove.toml` (手順 2) | service を起動する (手順 3) |
 |---|---|---|---|
@@ -155,13 +155,15 @@ v1.25.0 は長いテキストを段落で分ける ([behavior.ja.md](behavior.ja
 
 - `<name>` は install の時の `--service-name`。付けていなければ `groove` なので、Linux の unit は `groove-groove` になる。
 - `<uid>` は `id -u` が出す数。
-- `<pid>` は `serve` を動かしている `groove.exe` の pid で、タスク マネージャーで分かる。スケジュールされたタスクを終了しても、server は止まらない。
-- install の時に `GROOVE_CONFIG_HOME` (Linux では `XDG_CONFIG_HOME` も) を設定していたら、`groove.toml` は別の場所にある ([config home](#groove-を-os-サービスとして登録-v080) を参照)。
+- `<pid>` は `serve` を動かしている `groove.exe` の pid で、タスク マネージャーで分かる。スケジュールされたタスクを終了しても、server は止まらない。ただし、`groove.exe` の隣に `groove-svc.exe` が無い状態で install したものは別で、その時はタスクを終了する。
+- `groove.toml` の path は、`--config` に渡す時に二重引用符で囲む (macOS の path には空白がある)。PowerShell では `%APPDATA%` を `$env:APPDATA` と書く。install の時に `GROOVE_CONFIG_HOME` (Linux では `XDG_CONFIG_HOME` も) を設定していたら、ファイルは別の場所にある ([config home](#groove-を-os-サービスとして登録-v080) を参照)。
 
-**手順 2 に server の `groove.toml` を付け忘れると**、組み込みの既定の設定で走ることがある。その時は次の 2 つが起きる:
+**手順 2 に server の `groove.toml` を付け忘れると**、組み込みの既定の設定で走ることがある。
 
-- `.md` 以外の文書がすべて索引から消える。正しいファイルを付けて打ち直せば、embed し直されて戻る。
-- Markdown が `exclude_headings` なしで切り直される。正しいファイルを付けて打ち直しても戻らず、そのファイルを付けた `groove index --force` で戻る。
+- 索引を既定の `bge-small-en-v1.5` 以外の model で作っていたら、`embedding model mismatch` で止まり、文書は変わらない。その message が勧める `--force` のコマンドは打たない: 索引全体が既定の model と既定の設定で作り直される。正しいファイルを付けて手順 2 を打ち直す。
+- 既定の model なら走り続け、次の 2 つが起きる:
+  - `.md` 以外の文書がすべて索引から消える。正しいファイルを付けて打ち直せば、embed し直されて戻る。
+  - Markdown が `exclude_headings` なしで切り直される。正しいファイルを付けて打ち直しても戻らず、そのファイルを付けた `groove index --force` で戻る。
 
 **止め忘れた server を `groove index` が見つけるとは限らない。** exit code 3 で止まるのは、ほかの process が writer lock (v1.22.0+) を持っている間だけ。`--no-watch` の server と、reader として起動した server は持っていない。v1.22.0 より前の版の server はロックを取らず、編集されたファイルを旧い分け方で書き続ける。
 

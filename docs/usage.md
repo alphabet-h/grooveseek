@@ -156,7 +156,7 @@ Everything else keeps its stored vectors, unless its chunks differ from what thi
 
 1. Stop every `groove serve` that uses this index: the service or daemon, and also any stdio server an MCP client started (close that client's session). Pause whatever runs `groove index` by itself, such as an edit hook or a scheduled job: otherwise its next run starts this long one.
 2. Run `groove index` with the new version from the command line, **with the same `groove.toml` as your server**, and wait until it finishes: `groove --config /path/to/groove.toml index`. A service set up by `groove service install` has such a file even if you never typed `--config`, and `groove index` does not find it by itself. Add `--kb-path` and `--model` if your server is given them.
-3. Start `groove serve` on the new version, and turn on again what you paused.
+3. Start `groove serve` on the new version, and turn on again what you paused. If the new `groove` is not at the path of the old one, the service would start the old one: use the new `groove` to run your `groove service install` command again, with `--force` added, instead.
 
 | OS | Stop the service (step 1) | Its `groove.toml` (step 2) | Start it again (step 3) |
 |---|---|---|---|
@@ -166,13 +166,15 @@ Everything else keeps its stored vectors, unless its chunks differ from what thi
 
 - `<name>` is the `--service-name` of the install. If you gave none it is `groove`, so the Linux unit is `groove-groove`.
 - `<uid>` is what `id -u` prints.
-- `<pid>` is that of the `groove.exe` that runs `serve`; Task Manager shows it. Ending the scheduled task does not stop the server.
-- The `groove.toml` is in another place if `GROOVE_CONFIG_HOME` (or `XDG_CONFIG_HOME` on Linux) was set at the install (see [the config home](#registering-groove-as-an-os-service-v080)).
+- `<pid>` is that of the `groove.exe` that runs `serve`; Task Manager shows it. Ending the scheduled task does not stop the server, unless it was installed without `groove-svc.exe` beside `groove.exe`; in that case end the task.
+- Put the path of the `groove.toml` in double quotes when you pass it to `--config` (the macOS one has a space). In PowerShell write `$env:APPDATA` for `%APPDATA%`. The file is in another place if `GROOVE_CONFIG_HOME` (or `XDG_CONFIG_HOME` on Linux) was set at the install (see [the config home](#registering-groove-as-an-os-service-v080)).
 
-**If step 2 runs without your server's `groove.toml`**, it can fall back to the built-in defaults. Two things then go wrong:
+**If step 2 runs without your server's `groove.toml`**, it can fall back to the built-in defaults.
 
-- Every document that is not `.md` is removed from the index. A run with the right file brings them back, embedded anew.
-- Markdown is split without your `exclude_headings`. A run with the right file does not repair that; `groove index --force` with that file does.
+- If the index was built with another model than the default `bge-small-en-v1.5`, the run stops with `embedding model mismatch` and changes no document. Do not run the `--force` command that message suggests: it rebuilds the whole index with the default model and the default settings. Run step 2 again with the right file.
+- Otherwise the run goes on, and two things go wrong:
+  - Every document that is not `.md` is removed from the index. A run with the right file brings them back, embedded anew.
+  - Markdown is split without your `exclude_headings`. A run with the right file does not repair that; `groove index --force` with that file does.
 
 **Do not count on `groove index` to notice a server you missed.** It stops with exit code 3 only while another process holds the writer lock (v1.22.0+). A `--no-watch` server and a server that started as a reader do not hold it. A server of a version before v1.22.0 takes no lock at all, and would go on splitting edited files the old way.
 
