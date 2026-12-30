@@ -67,7 +67,8 @@ groove がカレントディレクトリや Git の祖先で**見つけただけ
 role を埋める。したがって `model` 1 つだけ、上の例のように role 別 alias を両方、
 `model` と role 別 alias 1 つ、のどれでもよい。`dimension` は必須: groove は HTTP provider を作る前に
 この値でベクトル索引を開くか検証し、その後はベクトルの長さが異なるレスポンスを
-すべて拒否する。リクエストは 1 回あたり最大 64 入力のバッチで送る。groove は
+すべて拒否する。1 つのリクエストが運ぶのは最大 64 入力で、endpoint がそれだけの数を受けなければ
+もっと少なくなる (v1.25.0+、下の **endpoint が断った時・失敗した時** を参照)。groove は
 索引を開く・検証する・配信するために endpoint を probe しない (次元を必須にし
 probe しない理由は [ADR-0022](decisions/0022-embedding-provider-boundary.ja.md))。
 例外は強制再構築だけで、`groove index --force` と MCP ツール `rebuild_index` の
@@ -91,33 +92,49 @@ groove が拒否する。provider を切り替える時はこのキーを消す�
 provider) ではこのキーと `[embedding].model` が同じものを指すので、両方を書いた config も
 拒否される。どちらか一方を残すこと。
 
-**endpoint が断った時・失敗した時。** endpoint が HTTP 400・413・422 で入力を断った
-ファイルは、そのファイルだけが skip される: `groove index` は
+**endpoint が断った時・失敗した時。** HTTP 400・413・422 は、endpoint がリクエストの中身を
+断ったという意味である。入力が 2 つ以上なら、groove はリクエストを半分に切って分けて送り、また断られた
+部分はさらに切る (v1.25.0+)。そのため、1 つのリクエストで 64 入力より少ない数しか受けないサーバにも、
+設定は要らない。Hugging Face の Text Embeddings Inference は既定が 32 である。リクエストのすべての部分が
+受け付けられたら、groove は stderr に (`--quiet` でも) 1 行を出す。例:
+`The embedding endpoint refused a request of 64 inputs and accepted 32; sending at most 32 per request from now on`。
+その後は、process が終わるまでその大きさを守る。大きさが上がることはないので、サーバの上限を上げた後は
+`groove serve` を再起動すること。endpoint がまだ何も受け付けていない間は、断られたリクエストの次に先頭の
+入力を 1 つだけで送り、それも断られたらそのファイルを諦める。理由は
+[ADR-0034](decisions/0034-split-refused-embedding-requests.ja.md)。
+
+ファイルが skip されるのは、1 つだけで送った入力を endpoint が断った時である (v1.25.0 より前は、
+そのファイルのリクエストが 1 つでも断られた時)。`groove index` は
 `warning: <file>: embedding endpoint rejected the input (HTTP <status>); skipped, the index keeps what it had for this file`
 を出し、`skipped` に数え、そのファイルの既存の row を残して先へ進む。まだ row の無い
 ファイルは代わりに `skipped, this file is not in the index` と名指しされる。
 **`--force` のとき** (MCP `rebuild_index {force: true}` も) は、再構築が先に索引を空に
 するので全ファイルがこの立場になる: 断られたファイルが 1 つでもあれば、他のファイルを
 すべて索引し run を最後まで済ませたうえで exit 非 0 になる (MCP は counter の隣に `error`)。
-run が 1 つでも
-ファイルを (そのどのバッチも受け付けられないまま) 断られ、endpoint がどのバッチも受け付けなかった
-場合は、run を最後まで (削除も含めて) 済ませた
-うえで exit 非 0 で終わる: この形はファイルではなく `model` / `document_model` か
+
+endpoint がファイルを断り、その run ではどのファイルの入力も受け付けなかった場合は、run を最後まで
+(削除も含めて) 済ませたうえで exit 非 0 で終わる: この形はファイルではなく `model` / `document_model` か
 `endpoint` の誤りを指している。MCP `rebuild_index` は同じ run に `error` を返す。
+入力は順に送る。そのため、変わったファイルが 1 本だけで、断られる入力がその中に 1 つある run は、
+同じファイルの他の入力を先に送っていれば warning を出して exit 0 で終わり、それが最初の入力なら
+exit 非 0 で終わる。
+
 HTTP 429・5xx は再試行し (`max_retries`)、401・403 とその他の 4xx はその場で run を
-止める。status 行が届く前の timeout・接続失敗は再試行し、その他の通信エラーは run を
+止める。入力が多すぎるリクエストにこれらの status で答えるサーバには、小さくしたリクエストを送らない。
+サーバの上限を上げること。status 行が届く前の timeout・接続失敗は再試行し、その他の通信エラーは run を
 止める。status 行が届いたらその status で決まり、body が止まっても途中で切れても変わら
-ない (2xx で body が timeout したときは再試行する)。daemon は再試行の間 embedder を握ったままなので、検索もその間
-待たされる。それが困る所では `max_retries = 0` にする。入力は先に `max_input_chars`
-文字で切られる。日本語は 1 文字が 1 token を超えることがあるので、上限 8192 token の
-サーバでも 8000 文字を断る場合がある。warning が多くのファイルを挙げるなら
-`max_input_chars` を下げる。挙がるのが長いファイルだけなら、server が 1 つの request で受ける入力の数が
-groove の送る数より少ないのかもしれない。その時は `max_input_chars` を下げても直らない:
-[既存の索引を段落分割に更新する](#既存の索引を段落分割に更新する-v1250)の
-**OpenAI 互換 endpoint での費用**を参照。`groove-schema.toml` の宣言キーが変わった後は、断られた
-Markdown ファイルは「読めていない」ものとして数えられるので、endpoint が断り続ける間は
-新しい宣言フィールドの集合が記録されず、そのファイルを直すか、`max_input_chars` を下げるか、
-`groove index --force` を打つまで、検索は `fields` / `fields_not` の filter を断る。詳細は
+ない (2xx で body が timeout したときは再試行する)。timeout したリクエストも切らない。入力が 2 つ以上の
+リクエストの最後の試行が timeout だった時は、エラーが入力の数と `[embedding] timeout_seconds` を挙げる
+(v1.25.0+)。サーバが遅いなら、この値を上げる。daemon は再試行の間 embedder を握ったままなので、検索も
+その間待たされる。それが困る所では `max_retries = 0` にする。
+
+入力は先に `max_input_chars` 文字で切られる。日本語は 1 文字が 1 token を超えることがあるので、
+上限 8192 token のサーバでも 8000 文字を断る場合がある。warning が多くのファイルを挙げるなら
+`max_input_chars` を下げる。断られたファイルは毎回の run で送り直す。断られる入力より前の入力は
+そのたびに受け付けられ、課金のある endpoint ではその分が毎回課金される。`groove-schema.toml` の宣言キーが
+変わった後は、断られた Markdown ファイルは「読めていない」ものとして数えられるので、endpoint が
+断り続ける間は新しい宣言フィールドの集合が記録されず、そのファイルを直すか、`max_input_chars` を
+下げるか、`groove index --force` を打つまで、検索は `fields` / `fields_not` の filter を断る。詳細は
 [ADR-0025](decisions/0025-skip-rejected-inputs-and-retry-transient-embedding-failures.ja.md)。
 
 `--force` は、SQLite として開けなくなった `.groove.db` の修復手段でもある (書き込み途中の切断や、migration 中に kill されたプロセスで起きる)。その状態では file を開くすべてのコマンドが、file の場所 (`--kb-path` の**親ディレクトリ**にある) と 2 通りの直し方を message で示して失敗する: file を消して `groove index` を実行するか、`groove index --force` を実行する。後者は file と `-wal` / `-shm` の付随 file を置き換えて最初から作り直す。索引は corpus から完全に導出できるので失うものは無い。`--force` 無しでは file に触らない。
@@ -134,9 +151,9 @@ groove index --kb-path ./big-kb --quiet         # 完了まで silence
 groove index --kb-path ./big-kb --progress      # TTY ではバー、pipe では定期行
 ```
 
-`Done in` 行はその run が何をしたかを数える: `updated` (内容が変わって書き直したファイル)、`renamed`、`deleted`、`skipped` (disk にはあるが索引されなかった — read 不能 / size cap 超過 / 空 / hard link / 索引が持てない名前)、そして `frontmatter unparsed` (v1.7.0+)。最後のものは、その run で YAML frontmatter が parse できなかった Markdown の件数。各ファイルは上の `warning:` 行で名指しされ、`title` / `date` / `topic` 空で索引され、`frontmatter:unparsed` の tag が付くので `--tag-any frontmatter:unparsed` で一覧できる。frontmatter だけの stub は本文が無いので skip されるが、名指しはされたので数には入る。前回の索引から変わっていないファイルは再 parse されないので再カウントもされない。`--force` なら全件 parse し直す。例外は、v1.7.0 より前の版が書いた index に v1.7.0 以降を初めて当てる run で、変わっていない Markdown 全件の frontmatter を 1 回だけ読み直し、見つけたものに tag を付けて数え (再 embedding はしない)、`Tagged N unchanged Markdown document(s) ...` と報告する。次の run からは fast path に戻る。v1.25.0 で 1 回だけ走る Markdown の読み直し ([後述](#既存の索引を段落分割に更新する-v1250)) も、変わっていないファイルを parse する。frontmatter の点検が済んでいる索引では、壊れたものを `warning:` 行でもう一度名指しするが、数えるのはそのファイルの chunk が変わった時と、ファイルを skip した時だけ。`groove.toml` に `[index].fail_on_frontmatter_error = true` があると、run を完走して summary を出してから、この件数が 0 でなければ exit 1 で終わる。hard link と索引が持てない名前は v1.24.0 から `skipped` に数える。行の末尾が `, M not indexed (a name get_document cannot take, ...)` の時、その M は `skipped` の件数に含まれ、前のように足すものではない (行の文言は変わっていない)。名前のせいで外したディレクトリは、索引が読むはずのファイルを含むかによらず 1 つと数える。library の呼び手は skip したファイルを理由つきで `IndexResult::skipped_files` から受け取る ([ADR-0032](decisions/0032-report-why-each-file-was-not-indexed.ja.md))。その run で chunk を embed するか使い回した時は、chunk 数の後に `(this run: N embedded, M reused)` が付く (v1.21.0+)。先頭の数は索引全体、括弧はその run の数で、embedding model に送った chunk と、embed 入力 (chunk の本文。`[contextual]` ではパンくずを含む) が前と同じで保存済みの vector を使い回したもの。`--force` は全部計算し直す。endpoint がある file の入力を断り、他の変わった文書が使い回しだけで済んだ run は何も embed していないので、全入力を断られた run と同じく exit 非 0 で終わる。
+`Done in` 行はその run が何をしたかを数える: `updated` (内容が変わって書き直したファイル)、`renamed`、`deleted`、`skipped` (disk にはあるが索引されなかった — read 不能 / size cap 超過 / 空 / hard link / 索引が持てない名前)、そして `frontmatter unparsed` (v1.7.0+)。最後のものは、その run で YAML frontmatter が parse できなかった Markdown の件数。各ファイルは上の `warning:` 行で名指しされ、`title` / `date` / `topic` 空で索引され、`frontmatter:unparsed` の tag が付くので `--tag-any frontmatter:unparsed` で一覧できる。frontmatter だけの stub は本文が無いので skip されるが、名指しはされたので数には入る。前回の索引から変わっていないファイルは再 parse されないので再カウントもされない。`--force` なら全件 parse し直す。例外は、v1.7.0 より前の版が書いた index に v1.7.0 以降を初めて当てる run で、変わっていない Markdown 全件の frontmatter を 1 回だけ読み直し、見つけたものに tag を付けて数え (再 embedding はしない)、`Tagged N unchanged Markdown document(s) ...` と報告する。次の run からは fast path に戻る。v1.25.0 で 1 回だけ走る Markdown の読み直し ([後述](#既存の索引を段落分割に更新する-v1250)) も、変わっていないファイルを parse する。frontmatter の点検が済んでいる索引では、壊れたものを `warning:` 行でもう一度名指しするが、数えるのはそのファイルの chunk が変わった時と、ファイルを skip した時だけ。`groove.toml` に `[index].fail_on_frontmatter_error = true` があると、run を完走して summary を出してから、この件数が 0 でなければ exit 1 で終わる。hard link と索引が持てない名前は v1.24.0 から `skipped` に数える。行の末尾が `, M not indexed (a name get_document cannot take, ...)` の時、その M は `skipped` の件数に含まれ、前のように足すものではない (行の文言は変わっていない)。名前のせいで外したディレクトリは、索引が読むはずのファイルを含むかによらず 1 つと数える。library の呼び手は skip したファイルを理由つきで `IndexResult::skipped_files` から受け取る ([ADR-0032](decisions/0032-report-why-each-file-was-not-indexed.ja.md))。その run で chunk を embed するか使い回した時は、chunk 数の後に `(this run: N embedded, M reused)` が付く (v1.21.0+)。先頭の数は索引全体、括弧はその run の数で、embedding model に送った chunk と、embed 入力 (chunk の本文。`[contextual]` ではパンくずを含む) が前と同じで保存済みの vector を使い回したもの。`--force` は全部計算し直す。endpoint がある file の最初に送った入力を断り、他の変わった文書が使い回しだけで済んだ run は何も embed していないので、全入力を断られた run と同じく exit 非 0 で終わる。
 
-`.docx` の切り方を変えた版 (見出しを `word/styles.xml` から読む、本文を持たない見出しを次の節に畳む、表の行を 1 行に書く) で最初の `groove index` / `rebuild_index` は、変わっていない `.docx` を 1 回だけ読み直す。`.pptx` の読み方を変えた版 (v1.19.0: 表の行を 1 行に書き、改行を保つ) も、変わっていない `.pptx` を同じく 1 回だけ読み直し、専用の告知 (`Re-reading N unchanged .pptx document(s) once: table rows are now one line each, cells separated by tabs, and line breaks are kept; ...`) を、両方が走る時は `.docx` の告知の後に出す。どちらの読み直しも自分の形式のファイルしか読まない。`.docx` の告知行は、追いつく変更が表の変更だけの時は `table rows are now one line each, cells separated by tabs`、それ以外は `headings now come from word/styles.xml`。v1.20.0 は `.docx` / `.pptx` の chunk に表の行の位置も記録する: 追いつくのがその記録だけの形式では、告知は `table rows are now marked in each chunk` になり (`Re-reading N unchanged .docx document(s) once: table rows are now marked in each chunk; ...`、`.pptx` も同じ)、run は変わっていない `.docx` / `.pptx` を 1 回だけ読み直してその記録だけを書き、再 embedding はせず `updated` にも数えない。分かれ方が変わった文書は再 embedding して `updated` に数え、前と同じに分かれる文書はそのまま、新しい読み方で索引するものが無くなった文書 (例: `exclude_headings` が全セクションを覆うようになった `.docx` や Markdown) は索引から外して、空のファイルと同じく `skipped` に数える。`groove index` は文書を処理する前に `Re-reading N unchanged .docx document(s) once: ...` と知らせる (`--quiet` を付けた時は出さない)。MCP `rebuild_index` は quiet で走るので、そこでの手がかりは `updated` に数えられた再分割の文書だけ。そういう run で読めなかった `.docx` / `.pptx` / `.txt` / Markdown (サイズ上限超過や parse 失敗) は、変更されたファイルの parse 失敗と同じく、読めるまで以降の run ごとに試され `Skipping ...` 行が繰り返し出る。それ以外は次の run から fast path に戻る。どの形式でも、再分割した文書を embedding endpoint が断った場合は同じく以降の run ごとに試され、その run で他に何も embed されなければ、変更されたファイルの時と同じく exit 非 0 で終わる ([外部の OpenAI 互換 embedding](#外部の-openai-互換-embedding) を参照)。**`groove serve` を使っているなら、止めてから、新しい版で `groove index` を 1 回打って終わるまで待ち、その後に新しい版の `groove serve` を起動して `rebuild_index` を 1 回呼ぶこと** ([下の手順](#既存の索引を段落分割に更新する-v1250)はどの形式でも同じ): file watcher は変わったファイルしか読み直さないので、その run まで変わっていない `.docx` / `.pptx` は前の版が切った chunk のまま。旧版の daemon が動いたままだと、読み直しの後に編集された `.docx` / `.pptx` を旧判定で書き、それは `--force` でしか戻らない。v1.19.0 以前の daemon が動いたままだと、v1.20.0 の読み直しの後に編集された `.docx` / `.pptx` は表の行の位置を持たずに書かれ、次の編集か `--force` までそのまま残る。
+`.docx` の切り方を変えた版 (見出しを `word/styles.xml` から読む、本文を持たない見出しを次の節に畳む、表の行を 1 行に書く) で最初の `groove index` / `rebuild_index` は、変わっていない `.docx` を 1 回だけ読み直す。`.pptx` の読み方を変えた版 (v1.19.0: 表の行を 1 行に書き、改行を保つ) も、変わっていない `.pptx` を同じく 1 回だけ読み直し、専用の告知 (`Re-reading N unchanged .pptx document(s) once: table rows are now one line each, cells separated by tabs, and line breaks are kept; ...`) を、両方が走る時は `.docx` の告知の後に出す。どちらの読み直しも自分の形式のファイルしか読まない。`.docx` の告知行は、追いつく変更が表の変更だけの時は `table rows are now one line each, cells separated by tabs`、それ以外は `headings now come from word/styles.xml`。v1.20.0 は `.docx` / `.pptx` の chunk に表の行の位置も記録する: 追いつくのがその記録だけの形式では、告知は `table rows are now marked in each chunk` になり (`Re-reading N unchanged .docx document(s) once: table rows are now marked in each chunk; ...`、`.pptx` も同じ)、run は変わっていない `.docx` / `.pptx` を 1 回だけ読み直してその記録だけを書き、再 embedding はせず `updated` にも数えない。分かれ方が変わった文書は再 embedding して `updated` に数え、前と同じに分かれる文書はそのまま、新しい読み方で索引するものが無くなった文書 (例: `exclude_headings` が全セクションを覆うようになった `.docx` や Markdown) は索引から外して、空のファイルと同じく `skipped` に数える。`groove index` は文書を処理する前に `Re-reading N unchanged .docx document(s) once: ...` と知らせる (`--quiet` を付けた時は出さない)。MCP `rebuild_index` は quiet で走るので、そこでの手がかりは `updated` に数えられた再分割の文書だけ。そういう run で読めなかった `.docx` / `.pptx` / `.txt` / Markdown (サイズ上限超過や parse 失敗) は、変更されたファイルの parse 失敗と同じく、読めるまで以降の run ごとに試され `Skipping ...` 行が繰り返し出る。それ以外は次の run から fast path に戻る。どの形式でも、再分割した文書を embedding endpoint が断った場合は同じく以降の run ごとに試され、その run で endpoint が入力を 1 つも受け付けなければ、変更されたファイルの時と同じく exit 非 0 で終わる ([外部の OpenAI 互換 embedding](#外部の-openai-互換-embedding) を参照)。**`groove serve` を使っているなら、止めてから、新しい版で `groove index` を 1 回打って終わるまで待ち、その後に新しい版の `groove serve` を起動して `rebuild_index` を 1 回呼ぶこと** ([下の手順](#既存の索引を段落分割に更新する-v1250)はどの形式でも同じ): file watcher は変わったファイルしか読み直さないので、その run まで変わっていない `.docx` / `.pptx` は前の版が切った chunk のまま。旧版の daemon が動いたままだと、読み直しの後に編集された `.docx` / `.pptx` を旧判定で書き、それは `--force` でしか戻らない。v1.19.0 以前の daemon が動いたままだと、v1.20.0 の読み直しの後に編集された `.docx` / `.pptx` は表の行の位置を持たずに書かれ、次の編集か `--force` までそのまま残る。
 
 ### 既存の索引を段落分割に更新する (v1.25.0+)
 
@@ -187,10 +204,11 @@ MCP の `rebuild_index` でも同じ読み直しが走るが、告知が出ず�
 
 **run が出す行。** `groove index` は文書を処理する前に、読み直す形式ごとに 1 行を出す: `.txt` は `Re-reading N unchanged .txt document(s) once: ... (at least about P pieces in M document(s))`、`.md` も同じ形。片の数は、文に `at least` とあっても目安として読むこと。保存済みの長さから見積もった数で、段落の長さが片の半分を少し超える (750 字くらい) テキストでは実際の片が 2 倍くらいになることがあり、1,500 字を少し超えただけのファイルは 1 片多く数えることがある。最初の何回かの batch を embed した後に、時間の行がもう 1 つ出る。例: `Re-embedding about 1440 pieces: estimated 22 min at the current rate`。これは読み直し全体の時間で、もう済んだ片も含む。残り時間ではない。上の表の run では、実際の時間の約 0.8〜0.9 倍だった。段落が 750 字くらいのテキストでは、もとにする片の数が少なすぎるので短く出る: 実際の時間の、BGE-small で約 0.7 倍、BGE-M3 で約 0.4〜0.6 倍だった。片の少ない run では、この行は出ずに終わる。`--quiet`、MCP の `rebuild_index`、進捗の callback を渡した library の呼び出しでは、どの行も出ない。
 
-**OpenAI 互換 endpoint での費用。** 片はすべて endpoint に送られる。1,500 字を超える `.txt` は、これまで `max_input_chars` で切った入力 1 つだったが、片の数だけの入力になる。そのため run が送る request が増え、課金のある endpoint では課金される token も増える。1 つの request は 1 ファイルの片を 64 まで運ぶので、run の前に次の 2 つを確かめる:
+**OpenAI 互換 endpoint での費用。** 片はすべて endpoint に送られる。1,500 字を超える `.txt` は、これまで `max_input_chars` で切った入力 1 つだったが、片の数だけの入力になる。そのため run が送る request が増え、課金のある endpoint では課金される token も増える。1 つの request は 1 ファイルの片を 64 まで運ぶ。
 
-- **server が 1 つの request で受ける入力の数。** 64 より少ないと、片がその数を超えるファイルは丸ごと断られる。Hugging Face の Text Embeddings Inference は既定が 32 で、HTTP 422 を返す。`max_input_chars` を下げても直らない。server の上限を 64 に上げる (Text Embeddings Inference なら `--max-client-batch-size 64`)。断られたファイルは、server が受け付けるまで、索引に前の chunk を残す。その間はファイルの改名や移動をしない: groove は削除と新しいファイルとして扱うので、前の chunk が消える。
-- **server が 64 片にかける時間。** `timeout_seconds` (既定 60) を超え得るなら、`timeout_seconds` を上げる。上げないと、再試行の後にそのファイルで run が止まり、打ち直しても同じ所で止まる。
+- **run の前に、server が 64 片にかける時間を確かめる。** `timeout_seconds` (既定 60) を超え得るなら、`timeout_seconds` を上げる。上げないと、再試行の後にそのファイルで run が止まり、打ち直しても同じ所で止まる。
+- **1 つの request で 64 入力より少ない数しか受けない server にも、設定は要らない。** server が request を断ったら、groove はその後もっと小さい request を送る ([仕組み](#外部の-openai-互換-embedding))。Hugging Face の Text Embeddings Inference は既定が 32 で、`--max-client-batch-size 64` を付けて起動すれば、run ごとに最初に断られる request が無くなる。
+- **server が 1 つだけで断る片のあるファイル** (例えば片が server の token 上限を超える時) は、索引に前の chunk を残す。server が受け付けるまで、ファイルの改名や移動をしない: groove は削除と新しいファイルとして扱うので、前の chunk が消える。
 
 **前の版に戻して**、その版が索引に書いた時は、v1.25.0 以降に戻ったところで `groove index --force` を 1 回打つ。前の版はファイルを旧い分け方で書き、読み直しが済んだという記録は消さない。前の版の `--force` でも消えない。
 

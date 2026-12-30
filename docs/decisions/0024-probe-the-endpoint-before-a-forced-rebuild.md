@@ -129,6 +129,9 @@ the index. Nothing else probes.**
 - **The error is the one indexing would give**, because the probe goes through
   the same code. A server that accepts one input and refuses a batch of 64 is
   not caught; the probe does not try to be a load test.
+  *(2026-12-30, v1.25.0)* The probe still does not catch such a server, but the
+  rebuild now indexes its files: a refused request of several inputs is cut in
+  half and sent again ([ADR-0034](0034-split-refused-embedding-requests.md)).
 - **Tests hold it**, in `grooveseek/tests/openai_compatible_provider.rs`:
   `index_force_against_a_401_endpoint_leaves_the_existing_index_intact`,
   `index_force_against_a_failing_endpoint_leaves_the_existing_index_intact`

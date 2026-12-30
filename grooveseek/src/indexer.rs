@@ -1519,20 +1519,24 @@ pub struct IndexResult {
     pub unspellable: u32,
     /// (AW-04) Files skipped because the embedding endpoint refused their
     /// input before accepting any of it. Also counted in [`Self::skipped`]. A
-    /// file refused only after the endpoint accepted an earlier batch of it is
-    /// skipped (and in [`Self::skipped`]) but not counted here: the accepted
-    /// batch shows the configuration works; it is counted in
-    /// [`Self::embedded`] instead.
+    /// file refused only after the endpoint accepted an earlier request for it
+    /// is skipped (and in [`Self::skipped`]) but not counted here: the accepted
+    /// request shows the configuration works; it is counted in
+    /// [`Self::embedded`] instead. (kuriya 1325) A refused request of several
+    /// chunks is sent again in parts, in order, so for a file with one chunk the
+    /// endpoint will not take, that chunk's place decides: counted here when it
+    /// is the first of those the run had to embed, in [`Self::embedded`]
+    /// otherwise.
     pub embed_rejected: u32,
     /// (AW-04) Files for which the embedding endpoint accepted at least one
-    /// batch this run: every file embedded whole, plus every file refused
-    /// only after an earlier batch of it was accepted (skipped, and in
+    /// request this run: every file embedded whole, plus every file refused
+    /// only after an earlier request for it was accepted (skipped, and in
     /// [`Self::skipped`]). Either shows the endpoint and model work. Not
     /// [`Self::updated`]: a metadata-only update counts there without
     /// embedding anything.
     pub embedded: u32,
     /// (AW-04, codex P1 on PR #329) In a forced rebuild, the files the embedding
-    /// endpoint refused, outright or after an accepted batch. The rebuild emptied
+    /// endpoint refused, outright or after accepting part of it. The rebuild emptied
     /// the index first, so each of them is missing from it. Zero in an
     /// incremental run, where a refused file keeps its previous row.
     pub forced_rejected: u32,
@@ -1599,7 +1603,7 @@ impl IndexResult {
 
     /// (AW-04) Whether this run had the endpoint refuse at least one file's
     /// input outright ([`Self::embed_rejected`]) and accept nothing at all
-    /// ([`Self::embedded`], which counts a batch accepted before a refusal) --
+    /// ([`Self::embedded`], which counts a request accepted before a refusal) --
     /// which points at the configuration (model, endpoint) rather than at the
     /// files. One decision, rendered twice:
     /// `groove index` exits non-zero, MCP `rebuild_index` answers with an
@@ -2293,7 +2297,7 @@ pub fn rebuild_index(
         progress.announce(&md_reread_notice(md_rereads, md_estimate));
     }
 
-    // (AW-04) Files the endpoint accepted at least one batch of this run, measured on the
+    // (AW-04) Files the endpoint accepted at least one request for this run, measured on the
     // embedder rather than counted from `Updated`, which a metadata-only update also
     // returns. MCP holds the embedder's lock for the whole run (`server.rs`), so no
     // watcher embed falls in between.
@@ -2491,7 +2495,7 @@ pub fn rebuild_index(
             } => {
                 // W2 (#660).
                 list_skip(&mut skip_ledger, &entry.rel, skip_reason);
-                // A refusal that came after an accepted batch of the same file proves the
+                // A refusal that came after an accepted request for the same file proves the
                 // endpoint works, so it is not counted toward "every input rejected".
                 if reason == SKIPPED_EMBED_REJECTED
                     && embedder.documents_refused_after_accepting()
@@ -2882,8 +2886,8 @@ impl EmbeddedBaseline {
         }
     }
 
-    /// (AW-04) Files the endpoint accepted at least one batch of since `self` was read:
-    /// every file embedded whole, plus every file refused only after an earlier batch of it
+    /// (AW-04) Files the endpoint accepted at least one request for since `self` was read:
+    /// every file embedded whole, plus every file refused only after an earlier request for it
     /// was accepted.
     fn accepted_since(self, embedder: &Embedder) -> u32 {
         let accepted = (embedder.documents_embedded() - self.embedded)
