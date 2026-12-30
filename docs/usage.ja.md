@@ -161,13 +161,13 @@ v1.25.0 は長いテキストを段落で分ける ([behavior.ja.md](behavior.ja
 
 それ以外は保存済みの vector を使い続ける。ただし、別の理由で今の版の作る chunk と食い違っているものも、この run で揃う。例えば `--force` なしで変えていた `exclude_headings` は、ここで効く。その結果 chunk が残らなくなった Markdown は索引から外れ、`skipped` に数えられる。
 
-その run までは、索引にある chunk のまま検索できる。新しい版の server は変わったファイルだけを新しい分け方で書き、読み直しが残っていることは知らせない。`##` の見出しがある普通の Markdown だけの索引なら、下の手順の代わりに、すべての server を新しい版で起動し直して MCP の `rebuild_index` を 1 回呼べばよい。その間、検索は待たされる。stdio の server が複数あるなら、最初に起動した server の session で呼ぶ ([ほかの server は断る](clients.ja.md#1-つのナレッジベースを複数の-session-で使う))。
+その run までは、索引にある chunk のまま検索できる。新しい版の server は変わったファイルだけを新しい分け方で書き、読み直しが残っていることは知らせない。`##` の見出しがある普通の Markdown だけの索引なら、下の手順の代わりに、すべての server を新しい版で起動し直して MCP の `rebuild_index` を 1 回呼べばよい。その間、検索は待たされる。新しい `groove` を前と違う場所に置いたなら、起動し直す前に、手順 3 に書いた変更をする。`groove.toml` を見つけられなくなった server は組み込みの既定値で動き、`rebuild_index` が文書を索引から消すことがある。stdio の server が複数あるなら、最初に起動した server の session で呼ぶ ([ほかの server は断る](clients.ja.md#1-つのナレッジベースを複数の-session-で使う))。
 
 **手順。** 1 から 3 までの間、クライアントは検索できない。`groove service install` で入れた service のコマンドは、手順の下の表にある。
 
 1. この索引を使う `groove serve` をすべて止める。service や常駐の daemon だけでなく、MCP クライアントが起動した stdio の server も止める (そのクライアントの session を閉じる)。編集 hook や定期実行のように `groove index` を自動で打つものも止めておく。そのままだと、次に動いた時にこの長い run が始まる。手順 3 までは、stdio の server を起動する MCP クライアントの session を開かない: 手順 2 の間に起動した server は読むだけになり、再起動するまでそのままになる。
 2. 新しい版の `groove index` を、**server と同じ `groove.toml` を付けて**コマンドラインから打ち、終わるまで待つ: `groove --config /path/to/groove.toml index`。`groove service install` で入れた service は、自分で `--config` を打っていなくてもそういうファイルを読んでいて、`groove index` はそれを自分では見つけない。server に `--kb-path` や `--model` を渡しているなら、それも付ける。server に環境変数を渡しているなら (MCP クライアントの設定の `env` にある `FASTEMBED_CACHE_DIR`、`GROOVE_EMBEDDING_API_KEY`、`GROOVE_GRAMMAR_DIR` など)、打つ shell にも同じ値を設定する。server の引数に `--config` が無いなら (`groove service install` で入れた service には付いている、v0.20.0+)、先に下の**server が `groove.toml` を自分で見つけている場合**を読む。
-3. 新しい版の `groove serve` を起動し、止めておいたものを戻す。新しい `groove` を前と違う場所に置いたなら、service を起動すると旧い方が動く。代わりに、install の時の `groove service install` のコマンドを、新しい `groove` で `--force` を足して打ち直す。MCP クライアントの設定の `command` や、`groove` を path で呼んでいる hook・定期実行も、新しい path に書き換える。`groove.toml` を旧い `groove` の隣に置いているなら、新しい `groove` はそこを探さない。起動する前に、server の引数と hook・定期実行に、そのファイルの path を付けた `--config` を足す。足さないと、手順 4 が `.md` 以外の文書をすべて索引から消すことがある。
+3. 新しい版の `groove serve` を起動し、止めておいたものを戻す。新しい `groove` を前と違う場所に置いたなら、service を起動すると旧い方が動く。代わりに、install の時の `groove service install` のコマンドを、新しい `groove` で `--force` を足して打ち直す。MCP クライアントの設定の `command` や、`groove` を path で呼んでいる hook・定期実行も、新しい path に書き換える。`groove.toml` を旧い `groove` の隣に置いているなら、新しい `groove` はそこを探さない。起動する前に、server の引数と hook・定期実行に、そのファイルの path を付けた `--config` を足す。足さないと server は組み込みの既定値で動き、手順 4 が文書を索引から消すことがある: `.md` 以外の文書すべてと、組み込みの `exclude_dirs` の一覧だけにあるディレクトリの `.md`。
 4. server が起動したら、MCP の `rebuild_index` を 1 回呼ぶ。今度は短い。手順 2 の間に足した・編集した・消したファイルを、これが拾う: server は起動時にそういう変更を探さない。
 
 | OS | service を止める (手順 1) | service の `groove.toml` (手順 2) | service を起動する (手順 3) |
