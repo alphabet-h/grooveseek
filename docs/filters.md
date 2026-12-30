@@ -23,15 +23,26 @@ with **AND** semantics — all conditions must match for a chunk to appear in
 | `fields` | object | `{"status": ["active"], "environment": ["dev", "prod"]}` | Declared frontmatter keys (v1.9.0+): each key must hold one of its values |
 | `fields_not` | object | `{"status": ["deprecated"]}` | Drop a document holding one of the values; a document without the key stays |
 
-**These filters can return fewer hits than match.** `category`, `topic`,
-`path_globs`, `tags_any`, `tags_all`, `date_from`, `date_to` and `min_quality`
-are applied after the search has taken its candidates: a fixed number of the
-best-ranked chunks in the whole knowledge base. When a large file outside the
-filter fills those places, results that match can be missing, and the reply does
-not say so. A long `.txt` is many chunks (v1.25.0+), so one such file can do it.
-A `limit` above 10 takes more candidates. `fields` and `fields_not` are far
-less affected: they are applied while the candidates are taken, and the search by
-meaning looks through up to 4,096 of the nearest chunks for them.
+**`category`, `topic`, `path_globs`, `tags_any`, `tags_all`, `date_from` and
+`date_to` decide which documents are searched** (v1.25.0+). The search takes its
+candidates from the documents that match, so a large file outside the filter
+cannot take their places. When one of these filters is given, the quality filter
+(`min_quality`), `fields` and `fields_not` are applied before the candidates are
+taken too.
+
+**When none of these seven is given, results that match can be missing, and the
+reply does not say so.** The quality filter (`min_quality`, on by default) is then
+applied after a fixed number of the best-ranked chunks has been taken. When many
+low-quality chunks rank near the top, they fill those places. A `limit` above 10
+takes more candidates. `fields` and `fields_not` are far less affected: they are
+applied while the candidates are taken, and the search by meaning looks through up
+to 4,096 of the nearest chunks for them.
+
+**An excluded `-term` has a limit too, whichever filters are given.** The search by
+meaning takes the nearest chunks first, up to 4,096 of them, and then drops the ones
+that contain the term. When nearly all of those contain it, results that match can be
+missing from this half of the search, and the reply does not say so. The full-text
+half drops them before it takes its candidates.
 
 ## `path_globs`
 

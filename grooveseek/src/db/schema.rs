@@ -199,10 +199,11 @@ impl Database {
         // 新規 DB でも legacy DB でも、列が確保された後に同じ
         // INDEX (IF NOT EXISTS) を必ず張る。
         //
-        // KNN / FTS 経由の search は vec_chunks / fts_chunks 駆動で chunks を
-        // JOIN 後に Rust 側で filter するため、このインデックスは検索パス
-        // では使われない。`chunk_count_by_quality` (status 表示) および
-        // 将来の「低品質チャンクだけ一覧」クエリ用の副次インデックス。
+        // 使うのは 2 か所。1 つは KNN の前に低品質の chunk を外す sub-select
+        // (`DocumentScope::knn_predicate`): 文書を選ぶ filter のある検索と Connection Graph が
+        // 使い、この索引だけを読むので本文に触れない。もう 1 つは `chunk_count_by_quality`
+        // (status 表示)。文書を選ぶ filter の無い検索は、chunks を JOIN した後に Rust 側で
+        // quality を見るので、この索引を使わない。
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_chunks_quality ON chunks(quality_score);",
         )?;
