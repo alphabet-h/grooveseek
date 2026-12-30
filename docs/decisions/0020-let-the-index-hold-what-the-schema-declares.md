@@ -98,6 +98,10 @@ The question this answers: **who brings a declared key into the index, and when
   a test pins that this is accepted and correct. Should a later sqlite-vec
   refuse it, the leg falls back to filtering in Rust after the query, the way
   the other filters already work.
+  *(2026-12-30, v1.25.0)* The other filters that decide which documents are
+  searched no longer work that way: they are applied before the KNN picks its
+  candidates. Beside one of them, `fields` / `fields_not` are applied when the
+  matching documents are looked up, not in the KNN query.
 - `doctor` does not yet look at the table. `status` does not count it.
   *(2026-09-10, v1.11.0)* Retired: `doctor` reports `declared-fields-pending`
   (no recorded set — every state in which a field-filtered search is refused)

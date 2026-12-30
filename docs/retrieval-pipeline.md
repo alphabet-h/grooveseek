@@ -53,7 +53,7 @@ Every optional stage is a no-op when its config is off, so a v0.6.x configuratio
 
 ## Stage 1 — Hybrid candidate generation (always on)
 
-`vec_chunks` (sqlite-vec, L2 distance — its default metric) and `fts_chunks` (FTS5 trigram over three columns since v0.12.0 — `heading`, `context`, `content` — scored with bm25 at a 2× heading weight by default) each return their own top-N. Reciprocal Rank Fusion combines them on the Rust side with `k = 60` by default (the standard RRF constant). The score returned to clients is the RRF score (higher = better), not a distance.
+`vec_chunks` (sqlite-vec, L2 distance — its default metric) and `fts_chunks` (FTS5 trigram over three columns since v0.12.0 — `heading`, `context`, `content` — scored with bm25 at a 2× heading weight by default) each return their own top-N. Reciprocal Rank Fusion combines them on the Rust side with `k = 60` by default (the standard RRF constant). The score returned to clients is the RRF score (higher = better), not a distance. With a filter that decides which documents are searched (such as `category` or `path_globs`), each top-N is taken from the matching documents only (v1.25.0+); see [filters.md](filters.md).
 
 **How the query reaches FTS5** (v0.16.0+): the query string is not sent as-is. `parse_query` compiles it into a set of quoted phrases joined with ` OR `, and `ParsedQuery::match_expr` is the `MATCH` expression built from them:
 

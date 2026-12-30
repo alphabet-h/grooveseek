@@ -444,9 +444,10 @@ fn node_budget_detail(limit: u32) -> String {
 ///
 /// 縛れて**いない**もの: 1 回の KNN 自体のコスト。`vec0` に ANN 索引は無く
 /// 総当たりなので、KNN 1 回は KB のチャンク数 × 次元に比例する。つまりこの上限が
-/// 保証するのは「1 回の graph 呼び出しは検索 `max_nodes` 回分の仕事で収まる」
-/// という**相対的な**上界であって、絶対的な秒数ではない。実測値は
-/// [`DEFAULT_MAX_NODES`] の doc を参照。
+/// 保証するのは「1 回の graph 呼び出しは KNN `max_nodes` 回分の仕事で収まる」
+/// という**相対的な**上界であって、絶対的な秒数ではない。`dedup_by_path` の KNN は
+/// `fan_out` 個ではなく取れるだけの chunk を取るので 1 回が長い
+/// ([`Database::nearest_unvisited`])。実測値は [`DEFAULT_MAX_NODES`] の doc を参照。
 pub fn build_connection_graph(
     db: &Database,
     start_path: &str,
@@ -1446,6 +1447,10 @@ mod tests {
     /// property of the code: a caller who sets `max_seed_chunks` at or above
     /// `max_nodes` gets the degenerate graph back, and gets told so by the
     /// `node_budget` entry.
+    ///
+    /// (kuriya 1326) The remark in the body about chunks packed together describes the walk
+    /// as it was then. The start document is now left out before the KNN picks, so its
+    /// chunks no longer fill it.
     #[test]
     fn the_seed_cap_keeps_room_for_connections() {
         // 24 chunks spread far apart, each with one close neighbour document,

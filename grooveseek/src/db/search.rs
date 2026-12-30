@@ -60,9 +60,10 @@ pub const FIELD_FILTERS_PENDING: &str = "fields / fields_not cannot be applied: 
     has not run since the index was created); let `groove index` complete and retry";
 
 /// The `AND …` text and the values to bind for the declared-field filters
-/// (feature-58), numbered from `first`. Both search legs append this to their
-/// `WHERE`; the FTS leg starts at `?6` and the vector leg at `?3`, because
-/// both queries use **numbered** parameters and a bare `?` would be counted
+/// (feature-58), numbered from `first`. Three statements append this to their
+/// `WHERE`: the one that reads a scope ([`Database::read_scope`], from `?1`) and, in a
+/// search without a scope, the vector leg (from `?3`) and the FTS leg (from `?6`). The
+/// parameters are **numbered** because a bare `?` would be counted
 /// again where `bm25(...)` repeats in `ORDER BY` (the warning above the FTS
 /// query). Every value goes through a bind, never into the SQL text.
 fn field_predicates(
@@ -890,7 +891,8 @@ impl Database {
     /// `excluded` は [`Self::excluded_chunk_ids`] が返す「負の FTS 式にマッチした行」で、
     /// filter と同じく Rust 側で 1 行ずつ落とす。**空集合なら
     /// [`Self::search_vec_candidates`] と bit-exact** — over-fetch の条件にも入らず、
-    /// KNN も下の再取得ループを 1 周しかしない。
+    /// KNN も下の再取得ループを 1 周しかしない (scope なしで field filter があるときは別。
+    /// 下を参照)。
     ///
     /// # そのページが除外で行を落としたときだけ回す再取得ループ (codex review round 1・2、P2)
     ///

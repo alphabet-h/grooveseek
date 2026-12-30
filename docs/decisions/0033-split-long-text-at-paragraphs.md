@@ -225,6 +225,9 @@ pieces than a file may have?
   those pieces are close to each other they can take the places of the document's
   neighbours, so fewer connections come back, or none, and `truncated` does not say
   so; a larger `fan_out` looks at more candidates.
+  *(2026-12-30, v1.25.0)* Retired for the neighbours: the walk leaves out the start
+  document before it takes the nearest chunks, so its pieces no longer take their
+  places. It still has one seed per piece.
 - **Going back to an earlier version needs a `--force` on the return.** The earlier
   version does not know the two keys. It writes files the old way, and its own
   `--force` leaves the keys in place, so the pass does not run again. Run

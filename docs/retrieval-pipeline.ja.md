@@ -53,7 +53,7 @@ match_spans  → top-`limit` SearchHit を
 
 ## Stage 1 — Hybrid 候補生成 (常時 on)
 
-`vec_chunks` (sqlite-vec、L2 距離 — sqlite-vec 既定のメトリック) と `fts_chunks` (v0.12.0 以降は `heading` / `context` / `content` の 3 列に対する FTS5 trigram を bm25 でスコアリング、既定では見出しに 2 倍重み) からそれぞれ top-N を取り、Rust 側で Reciprocal Rank Fusion (既定 `k = 60`、RRF の標準定数) でマージする。クライアントに返す `score` は RRF スコア (大きいほど良い) で距離ではない。
+`vec_chunks` (sqlite-vec、L2 距離 — sqlite-vec 既定のメトリック) と `fts_chunks` (v0.12.0 以降は `heading` / `context` / `content` の 3 列に対する FTS5 trigram を bm25 でスコアリング、既定では見出しに 2 倍重み) からそれぞれ top-N を取り、Rust 側で Reciprocal Rank Fusion (既定 `k = 60`、RRF の標準定数) でマージする。クライアントに返す `score` は RRF スコア (大きいほど良い) で距離ではない。どの文書を検索するかを決めるフィルタ (`category` や `path_globs` など) があると、それぞれの top-N は一致する文書の中だけから取る (v1.25.0+)。[filters.ja.md](filters.ja.md) を参照。
 
 **クエリが FTS5 に届くまで** (v0.16.0+): クエリ文字列はそのまま投げられるわけではない。`parse_query` がクエリを quoted phrase の集合にコンパイルして ` OR ` で結合し、そこから組み立てた `MATCH` 式が `ParsedQuery::match_expr` である:
 

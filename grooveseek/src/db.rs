@@ -3981,6 +3981,10 @@ mod tests {
     /// 数えると、広げた先で読み直すのは**同じ prefix** なので、その行がまた除外として
     /// 数えられ、上限まで倍々に伸び続ける。しかも伸ばした先で「filter を通る遠い行」を
     /// 拾ってしまう — 同じクエリを除外なしで投げたら決して取ってこない行が返る。
+    ///
+    /// (kuriya 1327) ここの filter は category で、今は KNN の前に効くので、落ちる行は除外の
+    /// 判定まで来ない。KNN の後で落とす filter (`min_quality` だけの検索) の側は
+    /// `an_excluded_row_min_quality_also_rejects_does_not_widen` が見る。
     #[test]
     fn an_excluded_row_a_filter_also_rejects_does_not_widen() {
         let db = db_with_384();
@@ -4609,6 +4613,8 @@ mod tests {
         );
     }
 
+    /// (kuriya 1327) 本文のコメントは当時の説明。category は今は候補を取る前に効くので、
+    /// この 1 件を拾うのに over-fetch は要らない。
     #[test]
     fn test_search_hybrid_overfetches_when_filter_is_selective() {
         // filter で多数の候補が落ちるケース: BGE-small-en-v1.5 の 384 dim で
@@ -7089,6 +7095,8 @@ mod tests {
         );
     }
 
+    /// (kuriya 1327) 本文のコメントは当時の説明。`path_globs` は今は KNN の前に効くので、
+    /// over-fetch が効かなくなっても 1 件返る。この test では over-fetch を確かめられない。
     #[test]
     fn test_filter_has_any_triggers_overfetch_for_path_globs() {
         let db = db_with_384();
@@ -7151,6 +7159,8 @@ mod tests {
         assert_eq!(hits[0].path, "docs/keep.md");
     }
 
+    /// (kuriya 1327) 本文のコメントの「重複実装」は当時の話。2 つの脚は今は 1 つの述語を
+    /// 呼ぶ ([`search`] の `document_passes`)。
     #[test]
     fn test_filter_path_globs_applies_to_fts_branch() {
         // search_vec_candidates と search_fts_candidates は同じフィルタブロックを
