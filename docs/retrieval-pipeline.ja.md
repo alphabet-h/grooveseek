@@ -135,7 +135,7 @@ RRF の定数と bm25 の 3 つの列重みは、v0.13.0 以降 `groove.toml` �
 
 **cap の相互作用**: `max_expanded_tokens` は予測可能性のため embedder の最大シーケンス長以下に保つべき。BGE-M3 は 8192 max なので既定 2000 は十分余裕がある。embedder cap を超えて上げると、index 時には embedder が見ていない量のテキストが返される可能性がある。
 
-**長い日本語のテキスト**には既定より大きい値が要る。groove は 4 byte を 1 token と数えるので、1,500 字の片は約 1,125 token、前後の片を合わせると約 3,400 token になる。`max_expanded_tokens` を約 3,500 にすると、そうしたヒットに前後の片が付く。2000 ではヒットの片だけが返る。
+**長い日本語のテキスト**には既定より大きい値が要る。groove は 4 byte を 1 token と数えるので、1,500 字の片 (長い `.txt` と `##` / `###` の無い Markdown は、v1.25.0 からこの長さの片に分かれる) は約 1,125 token、前後の片を合わせると約 3,400 token になる。`max_expanded_tokens` を約 3,500 にすると、そうしたヒットに前後の片が付く。2000 ではヒットの片だけが返る。
 
 **`token_count` が NULL の行**: v0.7.0 以前の index では `chunks.token_count` が NULL。Parent retriever はこれらの行に `len(content) / 4` フォールバックを使う (indexer 側の estimator と整合)。これがないと cap が silent に bypass される (元の codex が見つけたバグ。`tests/search_parent_integration.rs` で固定済み)
 

@@ -135,7 +135,7 @@ The score, rank, path, and `match_spans` of the original hit are **preserved**. 
 
 **Cap interaction**: `max_expanded_tokens` should be ≤ the embedder's max sequence length for predictability. BGE-M3's max is 8192, so the default 2000 leaves headroom. If you raise it past the embedder cap you risk returning more text than the embedder ever saw at index time.
 
-**Long Japanese text** needs a larger value than the default: groove counts one token per 4 bytes, so a piece of 1,500 characters is about 1,125 tokens, and the piece with both neighbours about 3,400. With `max_expanded_tokens` of about 3,500 such a hit comes with its neighbours; with 2000 it comes alone.
+**Long Japanese text** needs a larger value than the default: groove counts one token per 4 bytes, so a piece of 1,500 characters (long `.txt` files and Markdown without `##`/`###` headings are split into such pieces since v1.25.0) is about 1,125 tokens, and the piece with both neighbours about 3,400. With `max_expanded_tokens` of about 3,500 such a hit comes with its neighbours; with 2000 it comes alone.
 
 **NULL `token_count` rows**: pre-v0.7.0 indexes have NULL in `chunks.token_count`. Parent retriever falls back to `len(content) / 4` for these rows (matches the indexer's own estimator), so the cap is enforced even on legacy databases. Without this fallback the cap could be silently bypassed (the original codex-found bug is locked in by `tests/search_parent_integration.rs`).
 
