@@ -3984,7 +3984,7 @@ mod tests {
     ///
     /// (kuriya 1327) ここの filter は category で、今は KNN の前に効くので、落ちる行は除外の
     /// 判定まで来ない。KNN の後で落とす filter (`min_quality` だけの検索) の側は
-    /// `an_excluded_row_min_quality_also_rejects_does_not_widen` が見る。
+    /// [`an_excluded_row_min_quality_also_rejects_does_not_widen`] が見る。
     #[test]
     fn an_excluded_row_a_filter_also_rejects_does_not_widen() {
         let db = db_with_384();
@@ -7095,7 +7095,7 @@ mod tests {
         );
     }
 
-    /// (kuriya 1327) 本文のコメントは当時の説明。`path_globs` は今は KNN の前に効くので、
+    /// (kuriya 1327) 本文のコメントは当時の説明。[`SearchFilters::path_globs`] は今は KNN の前に効くので、
     /// over-fetch が効かなくなっても 1 件返る。この test では over-fetch を確かめられない。
     #[test]
     fn test_filter_has_any_triggers_overfetch_for_path_globs() {
