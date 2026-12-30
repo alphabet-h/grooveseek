@@ -86,6 +86,7 @@ describes when a decision is recorded and when a changelog entry is enough.
 | 31. One writer per index, by an operating-system lock | [en](decisions/0031-one-writer-per-index-by-an-os-lock.md) | [ja](decisions/0031-one-writer-per-index-by-an-os-lock.ja.md) |
 | 32. Report why each file was not indexed; the count is derived from the list | [en](decisions/0032-report-why-each-file-was-not-indexed.md) | [ja](decisions/0032-report-why-each-file-was-not-indexed.ja.md) |
 | 33. Split long text and huge Markdown sections at paragraphs; widen pieces to keep the chunk bound | [en](decisions/0033-split-long-text-at-paragraphs.md) | [ja](decisions/0033-split-long-text-at-paragraphs.ja.md) |
+| 34. Cut a refused embedding request in half, and keep the size that worked | [en](decisions/0034-split-refused-embedding-requests.md) | [ja](decisions/0034-split-refused-embedding-requests.ja.md) |
 
 ADR-0003's filename still says `kb-mcpignore`. The file it describes is now
 `.grooveignore`; an ADR is not edited after it is merged, and

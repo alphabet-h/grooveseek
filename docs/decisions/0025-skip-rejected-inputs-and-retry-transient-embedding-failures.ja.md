@@ -1,6 +1,6 @@
 # 25. embedding endpoint が断った入力は skip し、一時的な失敗は再試行する
 
-- Status: accepted
+- Status: accepted; partially superseded by [ADR-0034](0034-split-refused-embedding-requests.ja.md) (断られた request の入力が 2 つ以上なら半分に切って送り直す。ファイルを skip するのは、1 つだけで送った入力が断られた時)
 - Date: 2026-09-25
 - Deciders: プロジェクトオーナー
 - Applies to: v1.14.0

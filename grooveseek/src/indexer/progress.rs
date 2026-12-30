@@ -76,14 +76,18 @@ pub enum ProgressMode {
 ///   The bound below covers the embedding retry only, not these steps.
 /// - The longest stretch between two of those points is one document's
 ///   embedding. With `provider = "openai-compatible"` that includes the
-///   retries of every batch. A rough bound for one batch is
+///   retries of every request. A rough bound for one request is
 ///   `(max_retries + 1) * timeout_seconds + max_retries * 75` seconds, taking
 ///   every wait at its largest possible value. Adding up the bound of each
 ///   retry's own wait instead (60 seconds while `Retry-After` can set it, 75
 ///   seconds from the seventh retry on) gives 420 seconds with the defaults
 ///   and `11 * timeout_seconds + 660` seconds at `max_retries = 10`. Both are
-///   estimates from the constants, per batch; multiply by the number of
-///   batches the document needs. FastEmbed has no retry loop. One large
+///   estimates from the constants, per request; multiply by the number of
+///   requests the document needs. That is one per 64 pieces as long as the
+///   endpoint takes them. (kuriya 1325) A request it refuses for what it holds
+///   is sent again in halves, so a document can need more: fewer than two
+///   requests per piece, however few the endpoint takes at once, the refused
+///   ones included. FastEmbed has no retry loop. One large
 ///   document can still take minutes there: a long text is cut into up to
 ///   [`crate::parser::code::MAX_CHUNKS_PER_FILE`] pieces, each embedded.
 /// - A document whose move requires it to be parsed again (a rename across
@@ -762,7 +766,8 @@ const PASS_RATE_MIN_PIECES: usize = 8;
 /// hold what only the first request waits for, the connection and a server that loads its model,
 /// and the estimate would count that again for every slice still to come. So a run whose first
 /// slice is its last says nothing. A wait before a retry of a later slice (`Retry-After`) is in the
-/// time of that slice, and can make the estimate too long.
+/// time of that slice, and can make the estimate too long. So is a request the endpoint refused
+/// before the slice (kuriya 1325).
 pub(super) struct PassRate {
     /// The pieces the notices of the passes announced, together.
     planned: usize,

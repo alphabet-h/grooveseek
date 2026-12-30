@@ -1,6 +1,6 @@
 # 25. Skip inputs the embedding endpoint rejects, and retry the failures that pass
 
-- Status: accepted
+- Status: accepted; partially superseded by [ADR-0034](0034-split-refused-embedding-requests.md) (a refused request of several inputs is cut in half and sent again; a file is skipped when one input sent alone is refused)
 - Date: 2026-09-25
 - Deciders: project owner
 - Applies to: v1.14.0

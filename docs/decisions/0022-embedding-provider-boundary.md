@@ -124,6 +124,9 @@ stays the default implementation; the second is a vendor-neutral client for
   most 64 (`OPENAI_COMPATIBLE_BATCH_SIZE`). `dimensions` is sent only when
   `request_dimensions = true`, because not every server accepts it. Redirects
   are not followed.
+  *(2026-12-30, v1.25.0)* 64 is still the most one request holds. An endpoint
+  that refuses a request of several inputs is then sent smaller ones
+  ([ADR-0034](0034-split-refused-embedding-requests.md)).
 - **An index is identified by what GrooveSeek can know about its vectors.** The
   identity is the provider kind, the document alias, the query alias and the
   declared dimension, spelled
