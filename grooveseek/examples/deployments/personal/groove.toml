@@ -26,8 +26,8 @@ model = "bge-small-en-v1.5"
 # fastembed_cache_dir = "/home/you/.cache/huggingface/hub"
 
 # Indexing extensions. ["md"] is the default. Add "txt" if your KB also
-# contains plain-text notes (each .txt is titled from the filename, and one
-# over 1,500 characters is split into chunks at its paragraphs).
+# contains plain-text notes (each .txt is titled from the filename; since v1.25.0
+# one over 1,500 characters is split into chunks at its paragraphs).
 #
 # This key only takes effect from a config groove trusts -- one named with
 # --config (which the .mcp.json beside this file does), one next to the

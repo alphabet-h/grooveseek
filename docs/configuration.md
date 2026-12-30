@@ -22,11 +22,11 @@ reranker = "bge-v2-m3"
 # measured on, and far less for short ones. A search scores `limit * 5`
 # candidates, or 50 if that is more, as far as the index has that many chunks.
 # The model scores at most 16 of them at a time, which bounds the memory it needs.
-# With a very large .txt in the knowledge base the candidates are its pieces, up
-# to 512 tokens each. Over three .txt files of 50 MiB (411 pieces) a search with
-# the default limit took about 110 s on that machine (50 candidates, 3.8 GB of
-# committed memory), and one with `--limit 1000` about 17 minutes (all 411
-# pieces, 4.4 GB).
+# With a very large .txt in the knowledge base the candidates are its pieces
+# (v1.25.0+), up to 512 tokens each. Over three .txt files of 50 MiB (411
+# pieces) a search with the default limit took about 110 s on that machine (50
+# candidates, 3.8 GB of committed memory), and one with `--limit 1000` about 17
+# minutes (all 411 pieces, 4.4 GB).
 rerank_by_default = true
 fastembed_cache_dir = "/home/you/.cache/huggingface/hub"
 

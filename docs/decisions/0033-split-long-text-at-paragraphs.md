@@ -177,9 +177,9 @@ pieces than a file may have?
   what the parser makes today for another reason, such as an `exclude_headings`
   changed without `--force`.
 - **The server is down while it runs.** Stop every running `groove serve`, let
-  `groove index` finish, then start the new version and call its `rebuild_index`
-  once: a server that starts does not look for files edited while `groove index`
-  ran. Restarting the daemon first,
+  the new version's `groove index` finish, then start `groove serve` on the new
+  version and call its `rebuild_index` once: a server that starts does not look
+  for files edited while `groove index` ran. Restarting the daemon first,
   as ADR-0029 has it, would leave the pass to that daemon's `rebuild_index`, and the
   server answers nothing until it is done (ADR-0014).
 - **One file costs up to 512 embeddings**, as a source file does, where a `.txt`

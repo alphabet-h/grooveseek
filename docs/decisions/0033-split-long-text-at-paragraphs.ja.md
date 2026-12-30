@@ -142,8 +142,8 @@ ADR-0012 がコードについて決めたことはそのまま残る。
   テキストの片だけで、同じファイルのほかの節は vector を引き継ぐ。`--force` なしで
   `exclude_headings` を変えたなど、別の理由で今の parser と chunk が食い違う Markdown もこの時に
   書き直す。
-- **その間、server は止まる。** 動いている `groove serve` をすべて止め、`groove index` が終わるのを
-  待ってから、新しい版を起動し、その `rebuild_index` を 1 回呼ぶ: server は起動時に、`groove index` の
+- **その間、server は止まる。** 動いている `groove serve` をすべて止め、新しい版の `groove index` が終わるのを
+  待ってから、新しい版の `groove serve` を起動し、その `rebuild_index` を 1 回呼ぶ: server は起動時に、`groove index` の
   間に編集されたファイルを探さない。ADR-0029 のように daemon を先に再起動すると、pass はその daemon の
   `rebuild_index` で走り、server は終わるまで何にも答えない (ADR-0014)。
 - **1 ファイルの embedding は最大 512 回**で、ソースのファイルと同じ。`.txt` はこれまで 1 回だった。
