@@ -298,7 +298,9 @@ struct VecPageRequest<'a> {
 /// 「もう一度引くべきか」を決める材料なので、名前を付けて 1 個で返す。
 struct VecPage {
     /// クエリから読んだ行数。`fetch_k` に満たなければ、探す範囲 (scope、無ければ corpus) を
-    /// 読み切っている。scope なしで field filter があるときだけは、そう言えない。
+    /// 読み切っている。そう言えない場合が 2 つある: scope なしで field filter があるとき
+    /// (KNN の後で SQL が落とした行を数えない) と、[`VecPageRequest::one_per_document`] のとき
+    /// (SQL が返すのは文書ごとに 1 行、多くても `limit` 行)。
     rows_seen: usize,
     /// そのうち、**filter をすべて通ったうえで** `excluded` に載っていたので落とした
     /// 行数。filter が先に落とした行は数えない — その行は除外の有無に関わらず失われる。
@@ -382,7 +384,10 @@ impl Database {
     /// The body of [`Self::search_fts_candidates_parsed`], run inside whatever snapshot
     /// that wrapper (or the hybrid path) opened and on the scope it resolved there:
     /// `scope` is what [`Self::resolve_scope`] returned for the same `filters`.
-    fn search_fts_candidates_parsed_pinned(
+    ///
+    /// `pub(super)` for the tests of [`crate::db`] only: one of them hands it a scope wider
+    /// than `filters`, which no caller does.
+    pub(super) fn search_fts_candidates_parsed_pinned(
         &self,
         query: &ParsedQuery<'_>,
         limit: u32,
@@ -1102,7 +1107,8 @@ impl Database {
     /// [`VecPage::rows_seen`] が `fetch_k` に満たなければ、探す範囲 (scope、無ければ corpus) を
     /// 読み切ったということなので、呼び出し側はそこで再取得をやめる — ただし scope なしで
     /// field filter があるときは除く (codex P2 round 1 on PR #291、理由は
-    /// [`Database::search_vec_candidates_excluding`] の doc を参照)。
+    /// [`Database::search_vec_candidates_excluding`] の doc を参照)。`one_per_document` のときも
+    /// 読み切ったとは言えない: SQL が返すのは多くても `limit` 行で、`fetch_k` には届かない。
     /// [`VecPage::dropped_by_exclusion`] が 0 なら足りない原因は除外では
     /// ない (= filter) ので、やはりやめる。
     ///

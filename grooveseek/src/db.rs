@@ -4614,7 +4614,8 @@ mod tests {
     }
 
     /// (kuriya 1327) 本文のコメントは当時の説明。category は今は候補を取る前に効くので、
-    /// この 1 件を拾うのに over-fetch は要らない。
+    /// この 1 件を拾うのに over-fetch は要らない。over-fetch は
+    /// [`min_quality_alone_reads_past_the_low_quality_chunks_in_front`] が見る。
     #[test]
     fn test_search_hybrid_overfetches_when_filter_is_selective() {
         // filter で多数の候補が落ちるケース: BGE-small-en-v1.5 の 384 dim で
@@ -7096,7 +7097,8 @@ mod tests {
     }
 
     /// (kuriya 1327) 本文のコメントは当時の説明。[`SearchFilters::path_globs`] は今は KNN の前に効くので、
-    /// over-fetch が効かなくなっても 1 件返る。この test では over-fetch を確かめられない。
+    /// over-fetch が効かなくなっても 1 件返る。この test では over-fetch を確かめられない
+    /// ([`min_quality_alone_reads_past_the_low_quality_chunks_in_front`] が見る)。
     #[test]
     fn test_filter_has_any_triggers_overfetch_for_path_globs() {
         let db = db_with_384();
@@ -7160,7 +7162,9 @@ mod tests {
     }
 
     /// (kuriya 1327) 本文のコメントの「重複実装」は当時の話。2 つの脚は今は 1 つの述語を
-    /// 呼ぶ ([`search`] の `document_passes`)。
+    /// 呼ぶ ([`search`] の `document_passes`)。脚がそれを呼ばなくなっても、この test は通る:
+    /// filter の外の文書は SQL の時点で候補に入らない。脚の側の確認は
+    /// [`each_leg_checks_its_rows_even_when_the_scope_holds_every_document`] が見る。
     #[test]
     fn test_filter_path_globs_applies_to_fts_branch() {
         // search_vec_candidates と search_fts_candidates は同じフィルタブロックを
@@ -8952,6 +8956,14 @@ mod tests {
     /// An exact number rather than a bound: a third statement is a design
     /// change, and whoever makes it should say so here rather than find a
     /// threshold already wide enough to hide it.
+    ///
+    /// (kuriya 1327) **Two is the count of a search without a filter and without an
+    /// excluded term**, which is what the loop below asks for. `min_quality` alone keeps
+    /// it ([`a_min_quality_search_still_issues_two_statements`]). A filter that picks
+    /// documents ([`SearchFilters::has_scope`]) adds three, whatever the corpus holds:
+    /// `BEGIN`, one read of the documents and `COMMIT`, counted in
+    /// [`a_scoped_hybrid_search_reads_one_snapshot`]. A field filter and an excluded term
+    /// add statements of their own, which neither test counts.
     #[test]
     fn a_hybrid_search_issues_two_statements_whatever_it_is_asked() {
         /// One vector query, one full-text query.
@@ -10753,6 +10765,74 @@ mod tests {
         assert_eq!(hit_ids(&fts_leg(&db, 1, &filters)), [good], "full-text leg");
     }
 
+    /// `min_quality` alone is applied to the rows each leg read, so both have to read more
+    /// than `limit` of them. It is on by default: this is every search without another
+    /// filter, and the main thing [`search::FILTER_OVERFETCH_FACTOR`] is left for.
+    #[test]
+    fn min_quality_alone_reads_past_the_low_quality_chunks_in_front() {
+        let db = db_with_384();
+        let doc = add_document(&db, "a.md", None, None, &[], None);
+        let low = search::FILTER_OVERFETCH_FACTOR - 1;
+        add_crowd(&db, doc, 0, low, 0.1);
+        let good = add_far_chunk(&db, doc, low as i32, 1.0);
+        let filters = SearchFilters {
+            min_quality: 0.3,
+            ..Default::default()
+        };
+
+        let (hits, attempts) = vec_leg(&db, 1, &filters, &HashSet::new());
+        assert_eq!(hit_ids(&hits), [good], "vector leg");
+        assert_eq!(attempts, 1, "read in one page, not by widening");
+        assert_eq!(hit_ids(&fts_leg(&db, 1, &filters)), [good], "full-text leg");
+    }
+
+    /// The document filters are checked again on the rows a leg read, although its SQL is
+    /// limited to the scope already. Nothing that asks for a search can tell whether that
+    /// check is there, so the legs are given what no caller gives them: a scope of every
+    /// document beside a filter that lets one of the two through.
+    #[test]
+    fn each_leg_checks_its_rows_even_when_the_scope_holds_every_document() {
+        for case in each_document_filter() {
+            let db = db_with_a_crowd(CROWD, case.crowd_date);
+            let everything = db
+                .read_scope(&SearchFilters::default(), &HashSet::new())
+                .unwrap();
+            for one_per_document in [false, true] {
+                let hits = db
+                    .nearest_unvisited(
+                        &dummy_embedding(0.5),
+                        50,
+                        one_per_document,
+                        &case.filters(),
+                        &everything,
+                        &HashSet::new(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    hit_paths(&hits),
+                    ["notes/wanted.md"],
+                    "KNN, one_per_document {one_per_document}: {}",
+                    case.name
+                );
+            }
+            let hits = db
+                .search_fts_candidates_parsed_pinned(
+                    &parse_query("zebrafish"),
+                    50,
+                    &case.filters(),
+                    FusionParams::default(),
+                    Some(&everything),
+                )
+                .unwrap();
+            assert_eq!(
+                hit_paths(&hits),
+                ["notes/wanted.md"],
+                "full-text: {}",
+                case.name
+            );
+        }
+    }
+
     /// `min_quality` is on by default, so counting it as a scope would make every ordinary
     /// search read the documents table; `fields` alone keeps the path it has.
     #[test]
@@ -11206,6 +11286,10 @@ mod tests {
     /// document is chosen on the ids, before the chunk text is read: a row that reached
     /// groove only to be skipped would have carried its text through the sort of the whole
     /// KNN.
+    ///
+    /// Not seen here: the reader stops at `limit` rows by itself, so a statement that had
+    /// more to give counts the same. That is
+    /// [`one_chunk_per_document_reads_the_text_of_limit_chunks_only`].
     #[test]
     fn one_chunk_per_document_reads_no_row_it_does_not_return() {
         let mut db = db_with_a_crowd(CROWD, "2025-06-01");
@@ -11238,6 +11322,40 @@ mod tests {
                 expected.len(),
                 "limit {limit}"
             );
+        }
+    }
+
+    /// The `LIMIT` of that statement is inside it, before the chunk text is joined. Without
+    /// it the answer is the same, but one chunk of every document the KNN reached has its
+    /// text read and sorted, on every expansion of a walk. To see past the reader, which
+    /// stops at `limit` rows it has *kept*, the nearest document is one that a filter
+    /// rejects after the read: the statement has then nothing left to give.
+    #[test]
+    fn one_chunk_per_document_reads_the_text_of_limit_chunks_only() {
+        let mut db = db_with_a_crowd(CROWD, "2025-06-01");
+        db.conn
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_ROW,
+                Some(count_traced_knn_rows),
+            )
+            .unwrap();
+        let everything = db
+            .read_scope(&SearchFilters::default(), &HashSet::new())
+            .unwrap();
+        for (limit, rows, expected) in [(1, 1, vec![]), (2, 2, vec!["notes/wanted.md"])] {
+            TRACED_KNN_ROWS.with(|c| c.set(0));
+            let hits = db
+                .nearest_unvisited(
+                    &dummy_embedding(0.5),
+                    limit,
+                    true,
+                    &category_filter("notes"),
+                    &everything,
+                    &HashSet::new(),
+                )
+                .unwrap();
+            assert_eq!(TRACED_KNN_ROWS.with(|c| c.get()), rows, "limit {limit}");
+            assert_eq!(hit_paths(&hits), expected, "limit {limit}");
         }
     }
 

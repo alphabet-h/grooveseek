@@ -38,6 +38,12 @@ takes more candidates. `fields` and `fields_not` are far less affected: they are
 applied while the candidates are taken, and the search by meaning looks through up
 to 4,096 of the nearest chunks for them.
 
+**An excluded `-term` has a limit too, whichever filters are given.** The search by
+meaning takes the nearest chunks first, up to 4,096 of them, and then drops the ones
+that contain the term. When nearly all of those contain it, results that match can be
+missing from this half of the search, and the reply does not say so. The full-text
+half drops them before it takes its candidates.
+
 ## `path_globs`
 
 - Patterns prefixed with `!` are exclusion patterns.

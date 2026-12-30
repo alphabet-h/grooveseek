@@ -282,8 +282,9 @@ pub struct GraphNode {
 pub struct GraphStats {
     pub total_nodes: usize,
     /// BFS 中に「新ノードが追加された」最大深さ。指定 `depth` に必ず到達する
-    /// わけではなく、候補が全て `min_similarity` や `visited` で枝刈られた場合は
-    /// それより浅い値になる。
+    /// わけではない。まだグラフに無い chunk が探す範囲に残っていない場合、残っていても
+    /// 全て `min_similarity` 未満の場合、`max_nodes` を使い切った場合は、それより浅い
+    /// 値になる。
     pub max_depth_reached: u32,
     pub knn_queries: u32,
     pub duration_ms: u64,
