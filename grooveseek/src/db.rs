@@ -80,9 +80,10 @@ thread_local! {
 
 // KNN queries issued by `Database::search_vec_candidates_excluding` on the
 // current thread — *attempts*, not calls: an exclusion that empties the
-// over-fetch makes it widen `k` and ask again, and the difference between
-// "asked once" and "asked twice" is the only thing that distinguishes the
-// re-fetch loop from the single fetch it replaced.
+// over-fetch makes it widen `k` and ask again, and so does a field filter
+// without a scope. "Asked once" against "asked twice" is what tells the
+// re-fetch loop from a single fetch, and a document filter that goes into the
+// KNN from one that is worked around by widening.
 //
 // Thread-local and reset-before-use for the same reasons as
 // `FTS_CANDIDATE_CALLS` above.
@@ -393,6 +394,9 @@ impl<'a> SearchFilters<'a> {
     /// だけで判定していたが、feature-26 で新フィルタ (path_globs/tags/date)
     /// と一緒に扱う形に統合した。`min_quality` 単体指定でも over-fetch
     /// が発動する (`FILTER_OVERFETCH_CAP` で頭打ち、害は低い)。
+    ///
+    /// 「どの文書を検索するかを決めるフィルタがあるか」は別の問いで、
+    /// [`Self::has_scope`] が答える。
     pub fn has_any(&self) -> bool {
         self.category.is_some()
             || self.topic.is_some()
@@ -404,6 +408,24 @@ impl<'a> SearchFilters<'a> {
             || self.date_to.is_some()
             || self.fields.is_some_and(|f| !f.is_empty())
             || self.fields_not.is_some_and(|f| !f.is_empty())
+    }
+
+    /// Whether a filter decides **which documents** are searched: category, topic, path
+    /// globs, tags or a date bound. A search then reads the ids of those documents first
+    /// and takes its candidates from them only (kuriya 1327).
+    ///
+    /// Not `min_quality`: it is about a chunk, and it is on by default, so every ordinary
+    /// search would read the documents table. Not `fields` / `fields_not` on their own:
+    /// both legs already apply those in SQL. Beside one of the filters above they become
+    /// part of the scope.
+    pub(crate) fn has_scope(&self) -> bool {
+        self.category.is_some()
+            || self.topic.is_some()
+            || self.path_globs.is_some()
+            || !self.tags_any.is_empty()
+            || !self.tags_all.is_empty()
+            || self.date_from.is_some()
+            || self.date_to.is_some()
     }
 }
 
@@ -10454,5 +10476,705 @@ mod tests {
             assert_eq!(vec_paths, expected, "vector leg: {name}");
             assert_eq!(fts_paths, expected, "full-text leg: {name}");
         }
+    }
+
+    /// One document filter, held by value so a table of them can be built and
+    /// borrowed as [`SearchFilters`] one row at a time.
+    #[derive(Default)]
+    struct FilterCase {
+        name: &'static str,
+        /// The date of the document outside the filter: `date_from` needs an older
+        /// one than the document it lets through, `date_to` a newer one.
+        crowd_date: &'static str,
+        category: Option<&'static str>,
+        topic: Option<&'static str>,
+        path_globs: Option<CompiledPathGlobs>,
+        tags_any: Vec<String>,
+        tags_all: Vec<String>,
+        date_from: Option<&'static str>,
+        date_to: Option<&'static str>,
+    }
+
+    impl FilterCase {
+        fn filters(&self) -> SearchFilters<'_> {
+            SearchFilters {
+                category: self.category,
+                topic: self.topic,
+                path_globs: self.path_globs.as_ref(),
+                tags_any: &self.tags_any,
+                tags_all: &self.tags_all,
+                date_from: self.date_from,
+                date_to: self.date_to,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Every document filter on its own. Each lets `notes/wanted.md` of
+    /// [`db_with_a_crowd`] through and rejects `big/crowd.md`.
+    fn each_document_filter() -> Vec<FilterCase> {
+        let base = || FilterCase {
+            crowd_date: "2025-06-01",
+            ..Default::default()
+        };
+        vec![
+            FilterCase {
+                name: "category",
+                category: Some("notes"),
+                ..base()
+            },
+            FilterCase {
+                name: "topic",
+                topic: Some("wanted"),
+                ..base()
+            },
+            FilterCase {
+                name: "path include",
+                path_globs: Some(path_globs(&["notes/**"], &[])),
+                ..base()
+            },
+            FilterCase {
+                name: "path exclude only",
+                path_globs: Some(path_globs(&[], &["big/**"])),
+                ..base()
+            },
+            FilterCase {
+                name: "tags_any",
+                tags_any: vec!["absent".into(), "keep".into()],
+                ..base()
+            },
+            FilterCase {
+                name: "tags_all",
+                tags_all: vec!["keep".into(), "shared".into()],
+                ..base()
+            },
+            FilterCase {
+                name: "date_from",
+                date_from: Some("2026-01-01"),
+                ..base()
+            },
+            FilterCase {
+                name: "date_to",
+                crowd_date: "2027-06-01",
+                date_to: Some("2026-12-31"),
+                ..base()
+            },
+        ]
+    }
+
+    /// Adds `count` chunks to a document, the first one at chunk index `first`: each a
+    /// little farther from the query embedding `0.5` than the one before, all of them
+    /// nearer than anything at `0.1`, and with a better bm25 for `zebrafish` than
+    /// [`LONG_NOTE`]. Returns their ids.
+    fn add_crowd(db: &Database, doc: i64, first: i32, count: u32, quality: f32) -> Vec<i64> {
+        (0..count as i32)
+            .map(|i| {
+                db.insert_chunk(
+                    doc,
+                    first + i,
+                    None,
+                    None,
+                    "zebrafish",
+                    None,
+                    &dummy_embedding(0.5 - (i as f32 + 1.0) * 0.0001),
+                    quality,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    const LONG_NOTE: &str =
+        "a long note that mentions the zebrafish once among many other words about a pond";
+
+    /// Adds one chunk that every chunk of [`add_crowd`] ranks before, in both legs.
+    fn add_far_chunk(db: &Database, doc: i64, index: i32, quality: f32) -> i64 {
+        db.insert_chunk(
+            doc,
+            index,
+            None,
+            None,
+            LONG_NOTE,
+            None,
+            &dummy_embedding(0.1),
+            quality,
+        )
+        .unwrap()
+    }
+
+    /// `big/crowd.md` with `crowd` chunks that rank before the one chunk of
+    /// `notes/wanted.md` in both legs.
+    fn db_with_a_crowd(crowd: u32, crowd_date: &str) -> Database {
+        let db = db_with_384();
+        let big = add_document(
+            &db,
+            "big/crowd.md",
+            Some("big"),
+            Some("crowd"),
+            &["shared"],
+            Some(crowd_date),
+        );
+        add_crowd(&db, big, 0, crowd, 1.0);
+        let wanted = add_document(
+            &db,
+            "notes/wanted.md",
+            Some("notes"),
+            Some("wanted"),
+            &["keep", "shared"],
+            Some("2026-06-01"),
+        );
+        add_far_chunk(&db, wanted, 0, 1.0);
+        db
+    }
+
+    fn category_filter(category: &str) -> SearchFilters<'_> {
+        SearchFilters {
+            category: Some(category),
+            ..Default::default()
+        }
+    }
+
+    fn hit_paths(hits: &[(i64, SearchResult)]) -> Vec<&str> {
+        hits.iter().map(|(_, r)| r.path.as_str()).collect()
+    }
+
+    fn hit_ids(hits: &[(i64, SearchResult)]) -> Vec<i64> {
+        hits.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// The full-text leg asked for `zebrafish`.
+    fn fts_leg(db: &Database, limit: u32, filters: &SearchFilters<'_>) -> Vec<(i64, SearchResult)> {
+        db.search_fts_candidates("zebrafish", limit, filters, FusionParams::default())
+            .unwrap()
+    }
+
+    /// The vector leg asked for the embedding `0.5`, and how many KNN queries it took.
+    fn vec_leg(
+        db: &Database,
+        limit: u32,
+        filters: &SearchFilters<'_>,
+        excluded: &HashSet<i64>,
+    ) -> (Vec<(i64, SearchResult)>, usize) {
+        VEC_KNN_ATTEMPTS.with(|c| c.set(0));
+        let hits = db
+            .search_vec_candidates_excluding(&dummy_embedding(0.5), limit, filters, excluded)
+            .unwrap();
+        (hits, VEC_KNN_ATTEMPTS.with(|c| c.get()))
+    }
+
+    /// More chunks than the first page of a `limit = 1` search with a filter holds.
+    const CROWD: u32 = search::FILTER_OVERFETCH_FACTOR + 2;
+
+    /// (kuriya 1327) A crowd of nearer chunks outside the filter filled the KNN page, and
+    /// the one chunk inside it was never read. One KNN has to be enough: the filter goes
+    /// into the query, it is not worked around by asking for more rows.
+    #[test]
+    fn a_document_filter_reaches_a_chunk_behind_a_crowd_in_the_vector_leg() {
+        for case in each_document_filter() {
+            let db = db_with_a_crowd(CROWD, case.crowd_date);
+            let (hits, attempts) = vec_leg(&db, 1, &case.filters(), &HashSet::new());
+            assert_eq!(hit_paths(&hits), ["notes/wanted.md"], "{}", case.name);
+            assert_eq!(
+                attempts, 1,
+                "{}: found by filtering before the KNN, not by widening it",
+                case.name
+            );
+        }
+    }
+
+    /// (kuriya 1327) The full-text half of the test above: the crowd ranks better by bm25
+    /// and filled the rows under the `LIMIT`.
+    #[test]
+    fn a_document_filter_reaches_a_chunk_behind_a_crowd_in_the_full_text_leg() {
+        for case in each_document_filter() {
+            let db = db_with_a_crowd(CROWD, case.crowd_date);
+            assert_eq!(
+                hit_paths(&fts_leg(&db, 1, &SearchFilters::default())),
+                ["big/crowd.md"],
+                "fixture: the crowd has the better bm25"
+            );
+            assert_eq!(
+                hit_paths(&fts_leg(&db, 1, &case.filters())),
+                ["notes/wanted.md"],
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    /// (kuriya 1327) The same through [`Database::search_hybrid`], which reaches both legs
+    /// another way than the single-leg methods do. A search for 5 reads 500 rows of each
+    /// leg, and one file can be split into more chunks than that.
+    #[test]
+    fn a_hybrid_search_reaches_a_document_behind_a_crowd() {
+        let db = db_with_a_crowd(510, "2025-06-01");
+        let hits = db
+            .search_hybrid(
+                "zebrafish",
+                &dummy_embedding(0.5),
+                5,
+                &category_filter("notes"),
+                FusionParams::default(),
+            )
+            .unwrap();
+        let paths: Vec<&str> = hits.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["notes/wanted.md"]);
+    }
+
+    /// Chunks below `min_quality` inside a matching document take the places just as well as
+    /// chunks of another document. The chunk to find sits exactly on the threshold, which
+    /// the SQL condition and the Rust one must both read as passing: 0.7, because as an
+    /// `f32` it is a little less than the decimal number.
+    #[test]
+    fn low_quality_chunks_in_scope_do_not_take_the_places() {
+        let db = db_with_384();
+        let doc = add_document(&db, "notes/a.md", Some("notes"), None, &[], None);
+        add_crowd(&db, doc, 0, CROWD, 0.1);
+        let good = add_far_chunk(&db, doc, CROWD as i32, 0.7);
+        let filters = SearchFilters {
+            min_quality: 0.7,
+            ..category_filter("notes")
+        };
+
+        let (hits, attempts) = vec_leg(&db, 1, &filters, &HashSet::new());
+        assert_eq!(hit_ids(&hits), [good], "vector leg");
+        assert_eq!(attempts, 1);
+        assert_eq!(hit_ids(&fts_leg(&db, 1, &filters)), [good], "full-text leg");
+    }
+
+    /// `min_quality` is on by default, so counting it as a scope would make every ordinary
+    /// search read the documents table; `fields` alone keeps the path it has.
+    #[test]
+    fn min_quality_and_fields_alone_are_not_a_scope() {
+        let status = field_map(&[("status", &["active"])]);
+        for filters in [
+            SearchFilters::default(),
+            SearchFilters {
+                min_quality: 0.3,
+                ..Default::default()
+            },
+            SearchFilters {
+                fields: Some(&status),
+                ..Default::default()
+            },
+            SearchFilters {
+                fields_not: Some(&status),
+                ..Default::default()
+            },
+        ] {
+            assert!(!filters.has_scope(), "{filters:?}");
+        }
+        for case in each_document_filter() {
+            assert!(case.filters().has_scope(), "{}", case.name);
+        }
+    }
+
+    /// With a scope the field filter is part of it: the KNN is asked once although fewer
+    /// than `limit` chunks match, because nothing is dropped after it. (Without a scope the
+    /// leg widens instead, see
+    /// [`a_field_filter_that_empties_the_first_page_still_widens_to_the_match_past_it`].)
+    #[test]
+    fn a_scope_with_a_field_filter_asks_once() {
+        let db = db_with_384();
+        db.write_declared_fields(r#"["status"]"#).unwrap();
+        let status = |path: &str, value: &str| {
+            db.replace_document_fields(path, &[("status".to_string(), value.to_string())])
+                .unwrap();
+        };
+        let big = add_document(&db, "big/crowd.md", Some("big"), None, &[], None);
+        status("big/crowd.md", "active");
+        add_crowd(&db, big, 0, 2 * CROWD, 1.0);
+        for (path, value) in [("notes/new.md", "active"), ("notes/old.md", "deprecated")] {
+            let doc = add_document(&db, path, Some("notes"), None, &[], None);
+            status(path, value);
+            add_far_chunk(&db, doc, 0, 1.0);
+        }
+
+        let active = field_map(&[("status", &["active"])]);
+        let deprecated = field_map(&[("status", &["deprecated"])]);
+        for filters in [
+            SearchFilters {
+                fields: Some(&active),
+                ..category_filter("notes")
+            },
+            SearchFilters {
+                fields_not: Some(&deprecated),
+                ..category_filter("notes")
+            },
+        ] {
+            let (hits, attempts) = vec_leg(&db, 2, &filters, &HashSet::new());
+            assert_eq!(hit_paths(&hits), ["notes/new.md"], "vector leg");
+            assert_eq!(attempts, 1, "a short page has read the scope to its end");
+            assert_eq!(
+                hit_paths(&fts_leg(&db, 2, &filters)),
+                ["notes/new.md"],
+                "full-text leg"
+            );
+        }
+    }
+
+    /// An excluded term is still applied after the KNN, so a page it emptied has to be
+    /// widened inside a scope as it is without one, and no further than the scope goes.
+    #[test]
+    fn an_exclusion_inside_a_scope_still_widens() {
+        let db = db_with_384();
+        let big = add_document(&db, "big/crowd.md", Some("big"), None, &[], None);
+        add_crowd(&db, big, 0, 3 * CROWD, 1.0);
+        let notes = add_document(&db, "notes/a.md", Some("notes"), None, &[], None);
+        let mut excluded: HashSet<i64> = add_crowd(&db, notes, 0, CROWD, 1.0).into_iter().collect();
+        let behind = add_far_chunk(&db, notes, CROWD as i32, 1.0);
+
+        let (hits, attempts) = vec_leg(&db, 1, &category_filter("notes"), &excluded);
+        assert_eq!(hit_ids(&hits), [behind]);
+        assert_eq!(attempts, 2, "the first page held excluded chunks only");
+
+        excluded.insert(behind);
+        let (hits, attempts) = vec_leg(&db, 1, &category_filter("notes"), &excluded);
+        assert!(hits.is_empty());
+        assert_eq!(attempts, 2, "the second page has read the scope to its end");
+    }
+
+    /// `min_quality` alone is still applied after the KNN. A row it rejects is lost with or
+    /// without the exclusion, so it must not count as one the exclusion dropped: the leg
+    /// would widen, and return a row the same query without the exclusion never returns.
+    #[test]
+    fn an_excluded_row_min_quality_also_rejects_does_not_widen() {
+        let db = db_with_384();
+        let doc = add_document(&db, "a.md", None, None, &[], None);
+        let excluded: HashSet<i64> = add_crowd(&db, doc, 0, CROWD, 0.1).into_iter().collect();
+        add_far_chunk(&db, doc, CROWD as i32, 1.0);
+        let filters = SearchFilters {
+            min_quality: 0.3,
+            ..Default::default()
+        };
+
+        let (with_exclusion, attempts) = vec_leg(&db, 1, &filters, &excluded);
+        let (without, attempts_without) = vec_leg(&db, 1, &filters, &HashSet::new());
+        assert_eq!(hit_ids(&with_exclusion), hit_ids(&without));
+        assert_eq!((attempts, attempts_without), (1, 1));
+    }
+
+    /// No matching document is an answer: nothing, and not "no filter".
+    #[test]
+    fn an_empty_scope_is_an_empty_answer() {
+        let db = db_with_a_crowd(CROWD, "2025-06-01");
+        let nowhere = category_filter("nowhere");
+        let excluded = db.excluded_chunk_ids(Some("\"pond\"")).unwrap();
+        assert_eq!(excluded.len(), 1, "fixture: the exclusion matches a chunk");
+
+        for excluded in [&HashSet::new(), &excluded] {
+            let (hits, attempts) = vec_leg(&db, 5, &nowhere, excluded);
+            assert!(hits.is_empty(), "vector leg");
+            assert_eq!(attempts, 1);
+        }
+        assert!(fts_leg(&db, 5, &nowhere).is_empty(), "full-text leg");
+
+        // Taken for "no scope", the field filter would be the leg's own again, and the leg
+        // would widen past the crowd, which matches it, for a chunk that is not there.
+        db.write_declared_fields(r#"["status"]"#).unwrap();
+        db.replace_document_fields(
+            "big/crowd.md",
+            &[("status".to_string(), "active".to_string())],
+        )
+        .unwrap();
+        let active = field_map(&[("status", &["active"])]);
+        let nowhere_active = SearchFilters {
+            fields: Some(&active),
+            ..nowhere.clone()
+        };
+        let (hits, attempts) = vec_leg(&db, 1, &nowhere_active, &HashSet::new());
+        assert!(hits.is_empty(), "vector leg beside a field filter");
+        assert_eq!(attempts, 1, "an empty scope is a scope");
+
+        for query in ["zebrafish", "zebrafish -pond"] {
+            let hits = db
+                .search_hybrid(
+                    query,
+                    &dummy_embedding(0.5),
+                    5,
+                    &nowhere,
+                    FusionParams::default(),
+                )
+                .unwrap();
+            assert!(hits.is_empty(), "{query}");
+        }
+    }
+
+    /// A filter every document passes returns what no filter returns, in the same order,
+    /// equal distances and equal bm25 scores included.
+    #[test]
+    fn a_scope_of_every_document_changes_nothing() {
+        let db = db_with_384();
+        for d in 0..4 {
+            let doc = add_document(&db, &format!("d{d}.md"), None, None, &[], None);
+            for i in 0..10 {
+                db.insert_chunk(
+                    doc,
+                    i,
+                    None,
+                    None,
+                    if i % 2 == 0 { "zebrafish" } else { LONG_NOTE },
+                    None,
+                    // Four distances, each shared by chunks of every document.
+                    &dummy_embedding(0.5 - (i % 4) as f32 * 0.01),
+                    1.0,
+                )
+                .unwrap();
+            }
+        }
+        let everything = path_globs(&["**"], &[]);
+        let all = SearchFilters {
+            path_globs: Some(&everything),
+            ..Default::default()
+        };
+        let none = SearchFilters::default();
+        for limit in [1, 3, 7, 25, 40, 100] {
+            assert_eq!(
+                hit_ids(&vec_leg(&db, limit, &all, &HashSet::new()).0),
+                hit_ids(&vec_leg(&db, limit, &none, &HashSet::new()).0),
+                "vector leg, limit {limit}"
+            );
+            assert_eq!(
+                hit_ids(&fts_leg(&db, limit, &all)),
+                hit_ids(&fts_leg(&db, limit, &none)),
+                "full-text leg, limit {limit}"
+            );
+            let hybrid = |filters: &SearchFilters<'_>| {
+                db.search_hybrid_candidates(
+                    "zebrafish",
+                    &dummy_embedding(0.5),
+                    limit,
+                    filters,
+                    FusionParams::default(),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                hit_ids(&hybrid(&all)),
+                hit_ids(&hybrid(&none)),
+                "hybrid, limit {limit}"
+            );
+        }
+    }
+
+    /// A document without a category, topic, date or tags: outside a filter that asks for
+    /// one, inside every other. The scope is built by the same check as before it existed,
+    /// so a NULL is decided there and not by a comparison in SQL.
+    #[test]
+    fn documents_without_the_key_follow_the_same_rule_in_the_scope() {
+        let db = db_with_384();
+        let full = add_document(
+            &db,
+            "docs/full.md",
+            Some("notes"),
+            Some("wanted"),
+            &["keep", "shared"],
+            Some("2026-06-01"),
+        );
+        let bare = add_document(&db, "docs/bare.md", None, None, &[], None);
+        add_far_chunk(&db, full, 0, 1.0);
+        add_far_chunk(&db, bare, 0, 1.0);
+        db.execute_for_test("UPDATE documents SET tags = NULL WHERE path = 'docs/bare.md'")
+            .unwrap();
+
+        const FULL: &str = "docs/full.md";
+        const BARE: &str = "docs/bare.md";
+        for case in each_document_filter() {
+            let expected: &[&str] = match case.name {
+                "path include" => &[],
+                "path exclude only" => &[BARE, FULL],
+                _ => &[FULL],
+            };
+            let [vec_paths, fts_paths] = paths_of_both_legs(&db, &case.filters());
+            assert_eq!(vec_paths, expected, "vector leg: {}", case.name);
+            assert_eq!(fts_paths, expected, "full-text leg: {}", case.name);
+        }
+    }
+
+    /// Only the statement that reads the scope sees a document with malformed tags when a
+    /// tag filter is on, so it has to be the one that counts it: once per search. Without a
+    /// tag filter it decodes no tags, and the count is the legs' own, once per chunk read.
+    #[test]
+    fn malformed_tags_are_counted_once_per_search_under_a_tag_filter() {
+        let db = db_with_384();
+        let good = add_document(&db, "good.md", Some("notes"), None, &["keep"], None);
+        add_far_chunk(&db, good, 0, 1.0);
+        let broken = add_document(&db, "broken.md", Some("notes"), None, &["keep"], None);
+        add_crowd(&db, broken, 0, 3, 1.0);
+        db.execute_for_test("UPDATE documents SET tags = '[\"keep\"' WHERE path = 'broken.md'")
+            .unwrap();
+
+        let keep = ["keep".to_string()];
+        let counted = |filters: &SearchFilters<'_>| {
+            let before = db.tags_parse_failure_count();
+            let hits = db
+                .search_hybrid(
+                    "zebrafish",
+                    &dummy_embedding(0.5),
+                    10,
+                    filters,
+                    FusionParams::default(),
+                )
+                .unwrap();
+            (hits.len(), db.tags_parse_failure_count() - before)
+        };
+        assert_eq!(
+            counted(&SearchFilters {
+                tags_any: &keep,
+                ..Default::default()
+            }),
+            (1, 1),
+            "tags_any: the good document, and the broken one counted once"
+        );
+        assert_eq!(
+            counted(&SearchFilters {
+                tags_all: &keep,
+                ..Default::default()
+            }),
+            (1, 1),
+            "tags_all"
+        );
+        assert_eq!(
+            counted(&SearchFilters {
+                tags_any: &keep,
+                ..category_filter("elsewhere")
+            }),
+            (0, 0),
+            "a document another filter rejects has its tags left alone"
+        );
+        assert_eq!(
+            counted(&category_filter("notes")),
+            (4, 6),
+            "no tag filter: three broken chunks read by each of the two legs, none by the scope"
+        );
+    }
+
+    /// Turns the trace of [`record_traced_sql`] on and forgets what it held.
+    fn start_tracing(db: &mut Database) {
+        TRACED_SQL.with(|v| v.borrow_mut().clear());
+        db.conn
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(record_traced_sql),
+            )
+            .unwrap();
+    }
+
+    /// The traced statements since the last call, without the ones FTS5 issues itself
+    /// (it marks those with a leading `--`).
+    fn take_traced_statements() -> Vec<String> {
+        TRACED_SQL.with(|v| {
+            v.borrow_mut()
+                .drain(..)
+                .map(|sql| sql.trim_start().to_string())
+                .filter(|sql| !sql.starts_with("--"))
+                .collect()
+        })
+    }
+
+    /// A search with a scope reads the documents once, for both legs, inside one snapshot.
+    /// A leg that read its own could be given other documents than the first one.
+    #[test]
+    fn a_scoped_hybrid_search_reads_one_snapshot() {
+        let mut db = db_with_a_crowd(CROWD, "2025-06-01");
+        db.write_declared_fields(r#"["status"]"#).unwrap();
+        db.replace_document_fields(
+            "notes/wanted.md",
+            &[("status".to_string(), "active".to_string())],
+        )
+        .unwrap();
+        let active = field_map(&[("status", &["active"])]);
+        start_tracing(&mut db);
+        let search = |filters: &SearchFilters<'_>| {
+            let hits = db
+                .search_hybrid(
+                    "zebrafish",
+                    &dummy_embedding(0.5),
+                    5,
+                    filters,
+                    FusionParams::default(),
+                )
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            take_traced_statements()
+        };
+        let resolves = |traced: &[String]| {
+            traced
+                .iter()
+                .filter(|s| s.contains("FROM documents d"))
+                .count()
+        };
+
+        let traced = search(&category_filter("notes"));
+        assert_eq!(
+            traced.len(),
+            5,
+            "BEGIN, the scope, two legs, COMMIT: {traced:?}"
+        );
+        assert!(traced[0].starts_with("BEGIN"), "{traced:?}");
+        assert!(traced[4].starts_with("COMMIT"), "{traced:?}");
+        assert_eq!(resolves(&traced), 1, "{traced:?}");
+
+        // Beside a field filter as well, whose snapshot must not be opened inside this one.
+        let traced = search(&SearchFilters {
+            fields: Some(&active),
+            ..category_filter("notes")
+        });
+        assert!(traced[0].starts_with("BEGIN"), "{traced:?}");
+        assert!(traced[traced.len() - 1].starts_with("COMMIT"), "{traced:?}");
+        assert_eq!(resolves(&traced), 1, "{traced:?}");
+
+        // Inside a transaction of the caller there is nothing to open and nothing to end.
+        let tx = db.begin_transaction().unwrap();
+        take_traced_statements();
+        let traced = search(&category_filter("notes"));
+        assert_eq!(traced.len(), 3, "the scope and two legs: {traced:?}");
+        assert_eq!(resolves(&traced), 1, "{traced:?}");
+        assert!(!db.conn.is_autocommit(), "the caller's transaction is open");
+        tx.commit().unwrap();
+    }
+
+    /// The default search has a `min_quality` and nothing else: the two statements of
+    /// [`a_hybrid_search_issues_two_statements_whatever_it_is_asked`], with no scope read
+    /// and no transaction opened for it.
+    #[test]
+    fn a_min_quality_search_still_issues_two_statements() {
+        let mut db = db_with_a_crowd(CROWD, "2025-06-01");
+        start_tracing(&mut db);
+        db.search_hybrid(
+            "zebrafish",
+            &dummy_embedding(0.5),
+            5,
+            &SearchFilters {
+                min_quality: 0.3,
+                ..Default::default()
+            },
+            FusionParams::default(),
+        )
+        .unwrap();
+        let traced = take_traced_statements();
+        assert_eq!(traced.len(), 2, "{traced:?}");
+    }
+
+    /// The front ends hold [`Database::field_filter_snapshot`] until the answer is ready,
+    /// reranker included. A category filter must not make them hold a read transaction that
+    /// long; the snapshot of its scope is opened and closed around the legs.
+    #[test]
+    fn a_category_filter_opens_no_request_wide_snapshot() {
+        let db = db_with_a_crowd(CROWD, "2025-06-01");
+        let filters = category_filter("notes");
+        assert!(db.field_filter_snapshot(&filters).unwrap().is_none());
+        db.search_hybrid(
+            "zebrafish",
+            &dummy_embedding(0.5),
+            5,
+            &filters,
+            FusionParams::default(),
+        )
+        .unwrap();
+        assert!(
+            db.conn.is_autocommit(),
+            "the legs' snapshot ends with the legs"
+        );
     }
 }

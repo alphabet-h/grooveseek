@@ -37,8 +37,13 @@
 // exactly what it saw before. A hand-written list would be a second thing to
 // maintain and, on a move this size, a place to silently drop a name.
 use super::*;
-/// filter (category / topic) を Rust 側で適用する際の KNN / FTS の over-fetch 倍率。
-/// filter が選択的な場合に target `limit` 件に届くよう多めに候補を取る。
+/// filter か除外があるときに KNN / FTS から取る候補の倍率。SQL が返した行を Rust 側で
+/// 落としても `limit` 件に届くよう、多めに取る。
+///
+/// 文書を選ぶ filter (category / topic / path_globs / tags / date) は [`DocumentScope`] として
+/// SQL の中で先に効くので、この倍率に頼るのは `min_quality` だけの検索、`fields` /
+/// `fields_not` だけの検索、除外である。scope があるときも倍率は外さない: `chunk_id IN` が
+/// KNN の前に効くのは sqlite-vec の実装によるもので、それが失われたときの控えになる。
 ///
 /// `pub(super)` なのは、除外の再取得テストが「最初の枠を埋め尽くす数」をこの値から
 /// 導くため — 10 を書き写すと、倍率を変えた日にテストが黙って意味を失う。
@@ -151,8 +156,11 @@ fn matches_date_range(hit_date: Option<&str>, from: Option<&str>, to: Option<&st
 /// half; it is separate because the tags have to be decoded first, and a document this
 /// half rejects need not be.
 ///
-/// The one place these filters are decided, for both search legs. A document without the
-/// value a filter asks about (NULL) is outside that filter.
+/// The one place these filters are decided: for [`Database::resolve_scope`], which picks
+/// the documents a search is about, and for the rows both legs return. The legs ask again
+/// although their SQL is already limited to the scope, so that a document outside the
+/// filters is never returned even if that limit is lost. A document without the value a
+/// filter asks about (NULL) is outside that filter.
 fn document_passes(
     filters: &SearchFilters<'_>,
     path: &str,
@@ -172,12 +180,82 @@ fn tags_pass(filters: &SearchFilters<'_>, tags: &[String]) -> bool {
     matches_tags_any(tags, filters.tags_any) && matches_tags_all(tags, filters.tags_all)
 }
 
+/// The documents one search is about, as [`Database::resolve_scope`] read them: both legs
+/// take their candidates from these documents only (kuriya 1327), so a large file outside
+/// the filters cannot take the places of chunks inside them.
+///
+/// An empty list is a scope that holds nothing. The absence of a scope is `None` around
+/// this type, and means every document.
+pub(crate) struct DocumentScope {
+    /// The document ids as one JSON array, read in SQL through `json_each`: one parameter
+    /// whatever the number of documents.
+    ids_json: String,
+}
+
+impl DocumentScope {
+    /// The `AND ...` text that makes a KNN choose among the chunks of this scope, and the
+    /// values to bind, numbered from `first` (see [`field_predicates`] for why numbered).
+    ///
+    /// **`v.chunk_id IN (SELECT ...)` has to be spelled exactly so.** It is the form
+    /// sqlite-vec takes over and applies before it picks the `k` nearest. `c.id` is the
+    /// same number through the join and `+v.chunk_id` the same expression, and either one
+    /// runs without an error, but only on the `k` rows that have already been picked: the
+    /// defect this exists to fix, back again. sqlite-vec takes one such list per query, so
+    /// a further condition goes inside this sub-select, not beside it.
+    ///
+    /// `min_quality` is in it because low-quality chunks of a matching document would take
+    /// the places too. A `NOT IN` over the low ones, not `quality_score >=` on `sc`: both
+    /// sub-selects then read an index alone, and no chunk body.
+    fn knn_predicate(
+        &self,
+        first: usize,
+        min_quality: f32,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut binds = vec![rusqlite::types::Value::Text(self.ids_json.clone())];
+        let mut quality = String::new();
+        if min_quality > 0.0 {
+            quality = format!(
+                "
+                AND sc.id NOT IN (SELECT lq.id FROM chunks lq WHERE lq.quality_score < ?{})",
+                first + 1
+            );
+            binds.push(rusqlite::types::Value::Real(f64::from(min_quality)));
+        }
+        let sql = format!(
+            "
+              AND v.chunk_id IN (
+                SELECT sc.id FROM chunks sc
+                WHERE sc.document_id IN (SELECT value FROM json_each(?{first})){quality}
+              )"
+        );
+        (sql, binds)
+    }
+
+    /// The same for the full-text query, whose `LIMIT` counts the rows that are left after
+    /// its `WHERE`. The `+` keeps SQLite from starting at the documents: the full-text
+    /// index stays the table the query is driven by.
+    fn fts_predicate(
+        &self,
+        first: usize,
+        min_quality: f32,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut binds = vec![rusqlite::types::Value::Text(self.ids_json.clone())];
+        let mut sql = format!(" AND +c.document_id IN (SELECT value FROM json_each(?{first}))");
+        if min_quality > 0.0 {
+            sql.push_str(&format!(" AND c.quality_score >= ?{}", first + 1));
+            binds.push(rusqlite::types::Value::Real(f64::from(min_quality)));
+        }
+        (sql, binds)
+    }
+}
+
 /// [`Database::fetch_vec_page`] が KNN 1 回から持ち帰るもの。
 ///
 /// 3 要素の tuple にすると呼び出し側で `.0` / `.1` の意味が読めなくなる。どれも
 /// 「もう一度引くべきか」を決める材料なので、名前を付けて 1 個で返す。
 struct VecPage {
-    /// クエリから読んだ行数。`fetch_k` に満たなければ corpus を読み切っている。
+    /// クエリから読んだ行数。`fetch_k` に満たなければ、探す範囲 (scope、無ければ corpus) を
+    /// 読み切っている。scope なしで field filter があるときだけは、そう言えない。
     rows_seen: usize,
     /// そのうち、**filter をすべて通ったうえで** `excluded` に載っていたので落とした
     /// 行数。filter が先に落とした行は数えない — その行は除外の有無に関わらず失われる。
@@ -206,8 +284,9 @@ impl Database {
     /// FTS5 側の候補検索。最大 `limit` 件を bm25 昇順 (小さい = 関連度高) で返す。
     /// 返値は `(chunk_id, SearchResult の雛形)` のタプル列 (`score` は bm25)。
     ///
-    /// `search_vec_candidates` と同様に、category / topic フィルタが指定されて
-    /// いる場合は `FILTER_OVERFETCH_FACTOR` 倍を取りに行き、Rust 側で絞り込む。
+    /// [`Self::search_vec_candidates`] と同様に、文書を選ぶ filter は SQL の `LIMIT` より前に
+    /// 効く ([`DocumentScope`])。filter があるときは [`FILTER_OVERFETCH_FACTOR`] 倍を
+    /// 取りに行き、`min_quality` だけの検索は Rust 側で絞り込む。
     ///
     /// `fusion` の bm25 列重みが `bm25()` の第 2〜4 引数として渡る (feature-47)。
     ///
@@ -241,9 +320,16 @@ impl Database {
         filters: &SearchFilters<'_>,
         fusion: FusionParams,
     ) -> Result<Vec<(i64, SearchResult)>> {
-        // Pin the snapshot for the pending check and the query (see `field_filter_snapshot`).
-        let snapshot = self.field_filter_snapshot(filters)?;
-        let hits = self.search_fts_candidates_parsed_pinned(query, limit, filters, fusion)?;
+        // Pin the snapshot for the pending check, the scope and the query (see `leg_snapshot`).
+        let snapshot = self.leg_snapshot(filters)?;
+        let scope = self.resolve_scope(filters)?;
+        let hits = self.search_fts_candidates_parsed_pinned(
+            query,
+            limit,
+            filters,
+            fusion,
+            scope.as_ref(),
+        )?;
         if let Some(tx) = snapshot {
             tx.commit()?;
         }
@@ -251,13 +337,15 @@ impl Database {
     }
 
     /// The body of [`Self::search_fts_candidates_parsed`], run inside whatever snapshot
-    /// that wrapper (or the hybrid path) opened.
+    /// that wrapper (or the hybrid path) opened and on the scope it resolved there:
+    /// `scope` is what [`Self::resolve_scope`] returned for the same `filters`.
     fn search_fts_candidates_parsed_pinned(
         &self,
         query: &ParsedQuery<'_>,
         limit: u32,
         filters: &SearchFilters<'_>,
         fusion: FusionParams,
+        scope: Option<&DocumentScope>,
     ) -> Result<Vec<(i64, SearchResult)>> {
         #[cfg(test)]
         FTS_CANDIDATE_CALLS.with(|c| c.set(c.get() + 1));
@@ -282,11 +370,15 @@ impl Database {
         //
         // feature-47 D-4: 重みは **番号付き** bind parameter で渡す。匿名 `?` は
         // SELECT と ORDER BY で別々に採番されて既存の `?1`/`?2` と衝突し
-        // "statement uses 6, 5 supplied" になるため使ってはならない。feature-58
-        // の `?6` 以降は `field_predicates` が同じ理由で採番する。
+        // "statement uses 6, 5 supplied" になるため使ってはならない。`?6` 以降は
+        // `DocumentScope::fts_predicate` か `field_predicates` が同じ理由で採番する。
         // NaN / inf は bind 経路を silent に通ってしまうので、値域の防波堤は
         // `Config::validate()` 唯一 (D-2 / E-2)。
-        let (pred, pred_binds) = field_predicates(6, filters.fields, filters.fields_not);
+        // A scope already holds the `fields` / `fields_not` filters.
+        let (pred, pred_binds) = match scope {
+            Some(scope) => scope.fts_predicate(6, filters.min_quality),
+            None => field_predicates(6, filters.fields, filters.fields_not),
+        };
         let sql = format!(
             "SELECT c.id, bm25(fts_chunks, ?3, ?4, ?5) AS score,
                    c.content, c.heading, c.quality_score, c.document_id,
@@ -482,19 +574,99 @@ impl Database {
         filters: &SearchFilters<'_>,
         fusion: FusionParams,
     ) -> Result<(CandidateHits, CandidateHits)> {
-        // (local Codex on PR #291 after round 12, third pass) One snapshot for the whole
-        // request when a field filter is on: both legs, their pending checks and the vector
-        // leg's pages all read the same committed state -- see `field_filter_snapshot`.
-        let snapshot = self.field_filter_snapshot(filters)?;
+        // (local Codex on PR #291 after round 12, third pass) One snapshot for both legs when
+        // the search has a field filter or a scope: the scope, the pending checks, the
+        // vector leg's pages and the full-text query all read the same committed state --
+        // see `leg_snapshot`. The scope is read once here and both legs get the same one,
+        // so the bodies are called and not the wrappers, which would each read their own.
+        let snapshot = self.leg_snapshot(filters)?;
+        let scope = self.resolve_scope(filters)?;
         let parsed = parse_query(query_text);
         let excluded = self.excluded_chunk_ids(parsed.negative_match().as_deref())?;
-        let vec_hits =
-            self.search_vec_candidates_excluding(query_embedding, candidates, filters, &excluded)?;
-        let fts_hits = self.search_fts_candidates_parsed(&parsed, candidates, filters, fusion)?;
+        let vec_hits = self.search_vec_candidates_excluding_pinned(
+            query_embedding,
+            candidates,
+            filters,
+            &excluded,
+            scope.as_ref(),
+        )?;
+        let fts_hits = self.search_fts_candidates_parsed_pinned(
+            &parsed,
+            candidates,
+            filters,
+            fusion,
+            scope.as_ref(),
+        )?;
         if let Some(tx) = snapshot {
             tx.commit()?;
         }
         Ok((vec_hits, fts_hits))
+    }
+
+    /// Which documents `filters` lets through, or `None` when no filter decides that
+    /// ([`SearchFilters::has_scope`]) and the search is about every document.
+    ///
+    /// Read once per search, inside [`Self::leg_snapshot`], and given to every leg.
+    /// [`document_passes`] and [`tags_pass`] decide here as they do for the rows of a leg.
+    /// `fields` / `fields_not` are part of the statement, so a leg that has a scope does not
+    /// apply them again.
+    ///
+    /// Tags are decoded only under a tag filter, and only for the documents the other
+    /// filters let through. It is the counting reader
+    /// ([`Self::parse_tags_json_recording`]) because a document whose tags are malformed is
+    /// outside every tag filter: no leg reads it, so nothing else would count it.
+    fn resolve_scope(&self, filters: &SearchFilters<'_>) -> Result<Option<DocumentScope>> {
+        if !filters.has_scope() {
+            return Ok(None);
+        }
+        self.refuse_field_filters_while_pending(filters.fields, filters.fields_not)?;
+        let by_tags = !filters.tags_any.is_empty() || !filters.tags_all.is_empty();
+        let (pred, binds) = field_predicates(1, filters.fields, filters.fields_not);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT d.id, d.path, d.topic, d.category, d.tags, d.date
+             FROM documents d
+             WHERE 1 = 1{pred}"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+        let mut ids: Vec<i64> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let inside = document_passes(
+                filters,
+                row.get_ref(1)?.as_str()?,         // path
+                row.get_ref(3)?.as_str_or_null()?, // category
+                row.get_ref(2)?.as_str_or_null()?, // topic
+                row.get_ref(5)?.as_str_or_null()?, // date
+            ) && (!by_tags
+                || tags_pass(filters, &self.parse_tags_json_recording(row.get(4)?)));
+            if inside {
+                ids.push(row.get(0)?);
+            }
+        }
+        Ok(Some(DocumentScope {
+            ids_json: serde_json::to_string(&ids)?,
+        }))
+    }
+
+    /// The read snapshot the statements of one search's legs run inside, or `None` when
+    /// there is nothing to pin or the caller holds a transaction already.
+    ///
+    /// [`Self::field_filter_snapshot`], and one for a search with a scope: its document ids
+    /// are read by one statement and used by the next ones, which must not see another
+    /// committed state in between. For most filters the legs check each row again, but not
+    /// for `fields` / `fields_not`, which are only in the statement that reads the scope.
+    ///
+    /// Not a wider condition in [`Self::field_filter_snapshot`]: the front ends hold that
+    /// one until the answer is ready, reranker included, and a category filter would then
+    /// keep a read transaction open for as long as the reranker runs. This one ends with
+    /// the legs.
+    fn leg_snapshot(
+        &self,
+        filters: &SearchFilters<'_>,
+    ) -> Result<Option<rusqlite::Transaction<'_>>> {
+        if filters.has_scope() && self.conn.is_autocommit() {
+            return Ok(Some(self.conn.unchecked_transaction()?));
+        }
+        self.field_filter_snapshot(filters)
     }
 
     /// (local Codex on PR #291 after round 12, third pass) The read snapshot a
@@ -510,9 +682,10 @@ impl Database {
     /// until the commit see one committed state, so a refresh that begins in between is
     /// invisible to this request and the next request is refused. Opened only when a
     /// field filter is present (the only reader the generation protects) and only when
-    /// no transaction is open already (the hybrid path opens one for both legs; a leg
-    /// called on its own opens its own). A deferred transaction takes no write lock, so
-    /// it never blocks the writer whose commits it is shielded from.
+    /// no transaction is open already (the hybrid path opens one for both legs, a leg
+    /// called on its own opens its own; both through [`Self::leg_snapshot`], which also
+    /// opens one for a search with a scope). A deferred transaction takes no write lock,
+    /// so it never blocks the writer whose commits it is shielded from.
     ///
     /// `pub`, because the front ends open it **around the whole request** (local Codex on
     /// PR #291 after round 12, fourth pass): the candidates are not the last thing a
@@ -521,8 +694,9 @@ impl Database {
     /// the MCP tool open the snapshot before [`crate::server::run_search_pipeline`] and commit it after the
     /// parent retriever, and the legs, finding a transaction open, add none of their own
     /// (`eval` runs its golden queries without filters and opens nothing). A chunk a concurrent reindex replaced is then still the chunk the
-    /// request searched, not a hole in the answer. (An unfiltered search keeps the
-    /// pre-existing behaviour: no snapshot, each statement on the state committed then.)
+    /// request searched, not a hole in the answer. (Without a field filter there is no
+    /// snapshot around the request: a search with a scope has one around its legs, and an
+    /// unfiltered search has none, each statement on the state committed then.)
     pub fn field_filter_snapshot(
         &self,
         filters: &SearchFilters<'_>,
@@ -551,16 +725,18 @@ impl Database {
     ///
     /// Here rather than in the CLI arm or the MCP tool body, and in **both legs**
     /// rather than only where the hybrid search joins them: the refusal has one
-    /// implementation, called from the two places that build the field predicate
-    /// ([`Database::search_vec_candidates_excluding`] and
+    /// implementation, called from the three places that build the field predicate
+    /// ([`Database::resolve_scope`] and the bodies of
+    /// [`Database::search_vec_candidates_excluding`] and
     /// [`Database::search_fts_candidates_parsed`]), so no entry point can reach the
     /// predicate around it -- `groove search`, the MCP `search` tool, `eval`, `tune`,
     /// and the single-leg `pub` / `pub(crate)` methods ([`Database::search_similar`],
     /// [`Database::search_fts_candidates`]) a library caller or a sweep uses directly
     /// (local Codex on PR #291 after round 10: gating only
     /// [`Database::search_split_candidates`] left [`Database::search_similar`] answering
-    /// from the pending state). A hybrid search therefore asks twice, one tiny `index_meta` read
-    /// per leg, and only when a field filter is present. An empty map is not a filter
+    /// from the pending state). A hybrid search therefore asks once per leg, and once more when
+    /// it has a scope, each time one tiny `index_meta` read, and only when a field filter is
+    /// present. An empty map is not a filter
     /// and is not refused; `[]` (a completed pass that declared nothing) is a recorded
     /// answer, and a filter against it simply matches nothing, as documented.
     ///
@@ -640,11 +816,10 @@ impl Database {
     /// ベクトル検索で最大 `limit` 件の候補を `(chunk_id, SearchResult)` で返す。
     /// `score` フィールドには距離 (小さいほど類似) が入る。
     ///
-    /// category / topic フィルタが指定されている場合は、Rust 側でフィルタが
-    /// 適用されて候補が減る分を補うため `FILTER_OVERFETCH_FACTOR` 倍の
-    /// KNN を SQLite へ投げる ([`FILTER_OVERFETCH_CAP`] 上限)。
-    /// KNN 候補を `limit` 件返す。filter が効く場合は over-fetch してから
-    /// Rust 側で刈り込む。Connection Graph (`crate::graph`) でも利用する。
+    /// 文書を選ぶ filter (category / topic / path_globs / tags / date) があれば、KNN は
+    /// その文書の chunk の中だけで近い順を決める ([`DocumentScope`])。それ以外の filter が
+    /// 行を落とす分は、[`FILTER_OVERFETCH_FACTOR`] 倍 ([`FILTER_OVERFETCH_CAP`] 上限) を
+    /// 取って補う。Connection Graph ([`crate::graph`]) でも利用する。
     pub(crate) fn search_vec_candidates(
         &self,
         query_embedding: &[f32],
@@ -672,17 +847,19 @@ impl Database {
     /// - `limit` 件埋まった
     /// - そのページが除外で 1 行も落としていない ([`VecPage::dropped_by_exclusion`] が 0 =
     ///   **filter をすべて通った行**を除外で落とした数が 0)
-    /// - `fields` / `fields_not` が指定されていないときに限り、KNN が `fetch_k` に
-    ///   満たない行数を返した = corpus を読み切った
+    /// - KNN が `fetch_k` に満たない行数を返した = 探す範囲 (scope があればその文書、
+    ///   無ければ corpus) を読み切った
     /// - `fetch_k` が [`VEC_KNN_MAX_K`] に達した
     ///
-    /// 3 つ目に field filter の除外を付けたのは (codex P2 round 1 on PR #291)、
-    /// `fields` / `fields_not` が SQL 側の `WHERE` で落とした行は
-    /// [`VecPage::rows_seen`] に数えられないため、field filter があるときの
-    /// `fetch_k` 未満は corpus の残りと無関係に起きるからである。
+    /// **scope なしで `fields` / `fields_not` があるときは、2 つ目と 3 つ目を使わない**
+    /// (codex P2 round 1 on PR #291)。SQL の `WHERE` が KNN の後で落とした行は
+    /// [`VecPage::rows_seen`] に数えられないため、`fetch_k` 未満は corpus の残りと無関係に
+    /// 起きるからである。代わりに `fetch_k` が corpus の chunk 数に届いたかを見る。scope が
+    /// あるときは field filter も scope に入っていて KNN の後では何も落ちないので、filter の
+    /// 無い検索と同じ止め方でよい。
     ///
-    /// 2 つ目が「`excluded` が空」ではないのが要点 (round 2)。category / path / date /
-    /// quality の filter で `limit` に届かないのは feature-26 以来の既存挙動で、ここで
+    /// 2 つ目が「`excluded` が空」ではないのが要点 (round 2)。`min_quality` だけの検索が
+    /// `limit` に届かないのは feature-26 以来の既存挙動で、ここで
     /// 直す話ではない。「除外集合が空でなければ広げる」にすると、**取ってきた候補を 1 件も
     /// 落としていない** `-term` が、その filter 付きクエリの候補リストを変え、KNN を上限まで
     /// 引き延ばす — 同じクエリを除外なしで投げたときと挙動が違ってしまう。除外が原因で
@@ -707,10 +884,17 @@ impl Database {
         filters: &SearchFilters<'_>,
         excluded: &HashSet<i64>,
     ) -> Result<Vec<(i64, SearchResult)>> {
-        // Pin the snapshot for the pending check and every page (see `field_filter_snapshot`).
-        let snapshot = self.field_filter_snapshot(filters)?;
-        let hits =
-            self.search_vec_candidates_excluding_pinned(query_embedding, limit, filters, excluded)?;
+        // Pin the snapshot for the pending check, the scope and every page (see
+        // `leg_snapshot`).
+        let snapshot = self.leg_snapshot(filters)?;
+        let scope = self.resolve_scope(filters)?;
+        let hits = self.search_vec_candidates_excluding_pinned(
+            query_embedding,
+            limit,
+            filters,
+            excluded,
+            scope.as_ref(),
+        )?;
         if let Some(tx) = snapshot {
             tx.commit()?;
         }
@@ -718,21 +902,24 @@ impl Database {
     }
 
     /// The body of [`Self::search_vec_candidates_excluding`], run inside whatever
-    /// snapshot that wrapper (or the hybrid path) opened.
+    /// snapshot that wrapper (or the hybrid path) opened and on the scope it resolved
+    /// there: `scope` is what [`Self::resolve_scope`] returned for the same `filters`.
     fn search_vec_candidates_excluding_pinned(
         &self,
         query_embedding: &[f32],
         limit: u32,
         filters: &SearchFilters<'_>,
         excluded: &HashSet<i64>,
+        scope: Option<&DocumentScope>,
     ) -> Result<Vec<(i64, SearchResult)>> {
         self.refuse_field_filters_while_pending(filters.fields, filters.fields_not)?;
         // filter 指定があれば over-fetch する (詳細は SearchFilters::has_any)。
-        // category/topic/path_globs/tags/date は Rust 側フィルタなので
-        // 必ず over-fetch が必要、min_quality 単独でも fail-safe で広げる。
-        // fields / fields_not は SQL 側 (feature-58, field_predicates) だが、
-        // KNN の k 件から絞る点は同じなので over-fetch はやはり必要。
-        // 除外も同じ理由で広げる — 最近傍が除外語を含むだけで limit が埋まらなくなる。
+        // min_quality だけの検索は KNN の後に Rust 側で絞るので必要。
+        // fields / fields_not だけの検索も SQL 側 (feature-58, field_predicates) とはいえ
+        // KNN の k 件から絞る点は同じなので必要。
+        // scope があるときは KNN の前に効くので本来は要らないが、控えとして残す
+        // (FILTER_OVERFETCH_FACTOR の doc を参照)。
+        // 除外も広げる — 最近傍が除外語を含むだけで limit が埋まらなくなる。
         let mut fetch_k = if filters.has_any() || !excluded.is_empty() {
             limit
                 .saturating_mul(FILTER_OVERFETCH_FACTOR)
@@ -752,8 +939,11 @@ impl Database {
         // (codex P2 round 1 on PR #291) A field predicate lives inside the KNN SQL's
         // `WHERE`, so `rows_seen` only counts rows that survived it -- a page shorter
         // than `fetch_k` no longer proves the corpus is exhausted when one is active.
-        let field_filtered = filters.fields.is_some_and(|f| !f.is_empty())
-            || filters.fields_not.is_some_and(|f| !f.is_empty());
+        // Not so with a scope: the field filters are in the scope then, the KNN chooses
+        // inside it, and a page shorter than `fetch_k` has read the scope to its end.
+        let field_filtered = scope.is_none()
+            && (filters.fields.is_some_and(|f| !f.is_empty())
+                || filters.fields_not.is_some_and(|f| !f.is_empty()));
         // (local Codex on PR #291 after round 13, sixth pass) The one exhaustion signal that
         // survives a field predicate: the corpus size. Read once per request, inside the
         // request's snapshot; a page whose `fetch_k` already covers every chunk cannot be
@@ -766,14 +956,15 @@ impl Database {
         };
 
         loop {
-            let page = self.fetch_vec_page(&embedding_json, fetch_k, limit, filters, excluded)?;
-            // (local Codex on PR #291 after round 13) Under a field filter neither of the
-            // two "widening will not help" signals holds: `rows_seen` counts rows the SQL
-            // predicate let through (round 1), and `dropped_by_exclusion == 0` only says the
-            // *exclusion* dropped nothing -- the predicate may have emptied the whole page
-            // by itself, with a matching chunk sitting just past it. A field-filtered page
+            let page =
+                self.fetch_vec_page(&embedding_json, fetch_k, limit, filters, excluded, scope)?;
+            // (local Codex on PR #291 after round 13) Under a field filter without a scope
+            // neither of the two "widening will not help" signals holds: `rows_seen` counts
+            // rows the SQL predicate let through (round 1), and `dropped_by_exclusion == 0`
+            // only says the *exclusion* dropped nothing -- the predicate may have emptied the
+            // whole page by itself, with a matching chunk sitting just past it. Such a page
             // therefore keeps widening until `limit` is filled, the KNN cap is reached, or
-            // the page already spans the whole corpus; an unfiltered one stops as before.
+            // the page already spans the whole corpus; every other one stops as before.
             let widening_cannot_help = if field_filtered {
                 corpus_chunks.is_some_and(|total| fetch_k >= total)
             } else {
@@ -789,19 +980,24 @@ impl Database {
 
     /// KNN を 1 回だけ引き、行ごとの連言 (filter 群 → 除外) を通したものを返す。
     ///
-    /// [`VecPage::rows_seen`] が `fetch_k` に満たなければ corpus を読み切ったということ
-    /// なので、呼び出し側はそこで再取得をやめる — ただし field filter があるときは除く
-    /// (codex P2 round 1 on PR #291、理由は [`Database::search_vec_candidates_excluding`]
-    /// の doc を参照)。[`VecPage::dropped_by_exclusion`] が 0 なら足りない原因は除外では
+    /// `scope` があれば KNN はその文書の chunk の中だけで行い、`min_quality` も KNN の前に
+    /// 効く ([`DocumentScope::knn_predicate`])。`fields` / `fields_not` は scope に入っている
+    /// ので、ここでは足さない。Rust 側の filter は控えとしてそのまま残す。
+    ///
+    /// [`VecPage::rows_seen`] が `fetch_k` に満たなければ、探す範囲 (scope、無ければ corpus) を
+    /// 読み切ったということなので、呼び出し側はそこで再取得をやめる — ただし scope なしで
+    /// field filter があるときは除く (codex P2 round 1 on PR #291、理由は
+    /// [`Database::search_vec_candidates_excluding`] の doc を参照)。
+    /// [`VecPage::dropped_by_exclusion`] が 0 なら足りない原因は除外では
     /// ない (= filter) ので、やはりやめる。
     ///
     /// `limit` 件埋まった時点で読むのをやめるため、その場合はどちらの数も**途中まで**の
     /// 値になる。ただしそのときは呼び出し側の「埋まった」条件が先に成立するので、
     /// 2 つとも参照されない。
     ///
-    /// `rows_seen` は SQL が返した行数 (feature-58 の `fields` / `fields_not` は
-    /// `WHERE` 句の `EXISTS` / `NOT EXISTS` で SQLite 側が落とすため、その行は
-    /// 数えない — カウントの意味は Task 3 の Rust 側フィルタ群と同じ)。
+    /// `rows_seen` は SQL が返した行数 (scope なしの `fields` / `fields_not` は feature-58 の
+    /// `WHERE` 句の `EXISTS` / `NOT EXISTS` で SQLite 側が KNN の後に落とすため、その行は
+    /// 数えない)。
     fn fetch_vec_page(
         &self,
         embedding_json: &str,
@@ -809,8 +1005,12 @@ impl Database {
         limit: u32,
         filters: &SearchFilters<'_>,
         excluded: &HashSet<i64>,
+        scope: Option<&DocumentScope>,
     ) -> Result<VecPage> {
-        let (pred, pred_binds) = field_predicates(3, filters.fields, filters.fields_not);
+        let (pred, pred_binds) = match scope {
+            Some(scope) => scope.knn_predicate(3, filters.min_quality),
+            None => field_predicates(3, filters.fields, filters.fields_not),
+        };
         let sql = format!(
             "SELECT v.chunk_id, v.distance,
                    c.content, c.heading, c.quality_score, c.document_id,

@@ -721,7 +721,7 @@ impl<'a> ParsedQuery<'a> {
     /// **ヒットごとに** [`query_phrases`] を呼ぶので、分割側で警告すると N 件返した
     /// クエリが同じ警告を N+1 回出す (codex review P2、PR #138)。稀にしか出ないことが
     /// 信号としての価値を作っているので、それを潰さない。production の呼び出し点は
-    /// [`crate::db::Database::search_fts_candidates_parsed`] だけ。
+    /// [`crate::db::Database::search_fts_candidates_parsed`] の本体 (hybrid 検索もここを通る) だけ。
     ///
     /// 上限に当たって落ちるのはクエリ**末尾**の phrase なので、検索は成功したまま
     /// recall だけが静かに下がる — 気付けない類の劣化である。dogfood の golden 37 件では
