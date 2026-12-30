@@ -180,21 +180,32 @@ fn tags_pass(filters: &SearchFilters<'_>, tags: &[String]) -> bool {
     matches_tags_any(tags, filters.tags_any) && matches_tags_all(tags, filters.tags_all)
 }
 
-/// The documents one search is about, as [`Database::resolve_scope`] read them: both legs
+/// The documents one search is about, as [`Database::read_scope`] read them: both legs
 /// take their candidates from these documents only (kuriya 1327), so a large file outside
-/// the filters cannot take the places of chunks inside them.
+/// the filters cannot take the places of chunks inside them. A connection graph has one for
+/// the whole walk (kuriya 1326): the documents it may still reach.
 ///
 /// An empty list is a scope that holds nothing. The absence of a scope is `None` around
 /// this type, and means every document.
 pub(crate) struct DocumentScope {
-    /// The document ids as one JSON array, read in SQL through `json_each`: one parameter
-    /// whatever the number of documents.
-    ids_json: String,
+    ids: Vec<i64>,
+}
+
+/// Ids as one JSON array, read in SQL through `json_each`: one parameter whatever their
+/// number.
+fn json_ids(ids: &impl serde::Serialize) -> Result<rusqlite::types::Value> {
+    Ok(rusqlite::types::Value::Text(serde_json::to_string(ids)?))
 }
 
 impl DocumentScope {
+    /// Takes one document out, for a walk that wants no more chunks of it.
+    pub(crate) fn remove(&mut self, document_id: i64) {
+        self.ids.retain(|id| *id != document_id);
+    }
+
     /// The `AND ...` text that makes a KNN choose among the chunks of this scope, and the
     /// values to bind, numbered from `first` (see [`field_predicates`] for why numbered).
+    /// `visited` are chunks of the scope the KNN must not choose; a search has none.
     ///
     /// **`v.chunk_id IN (SELECT ...)` has to be spelled exactly so.** It is the form
     /// sqlite-vec takes over and applies before it picks the `k` nearest. `c.id` is the
@@ -210,25 +221,34 @@ impl DocumentScope {
         &self,
         first: usize,
         min_quality: f32,
-    ) -> (String, Vec<rusqlite::types::Value>) {
-        let mut binds = vec![rusqlite::types::Value::Text(self.ids_json.clone())];
-        let mut quality = String::new();
+        visited: &HashSet<i64>,
+    ) -> Result<(String, Vec<rusqlite::types::Value>)> {
+        let mut binds = vec![json_ids(&self.ids)?];
+        let mut left_out = String::new();
         if min_quality > 0.0 {
-            quality = format!(
+            left_out.push_str(&format!(
                 "
                 AND sc.id NOT IN (SELECT lq.id FROM chunks lq WHERE lq.quality_score < ?{})",
-                first + 1
-            );
+                first + binds.len()
+            ));
             binds.push(rusqlite::types::Value::Real(f64::from(min_quality)));
+        }
+        if !visited.is_empty() {
+            left_out.push_str(&format!(
+                "
+                AND sc.id NOT IN (SELECT value FROM json_each(?{}))",
+                first + binds.len()
+            ));
+            binds.push(json_ids(visited)?);
         }
         let sql = format!(
             "
               AND v.chunk_id IN (
                 SELECT sc.id FROM chunks sc
-                WHERE sc.document_id IN (SELECT value FROM json_each(?{first})){quality}
+                WHERE sc.document_id IN (SELECT value FROM json_each(?{first})){left_out}
               )"
         );
-        (sql, binds)
+        Ok((sql, binds))
     }
 
     /// The same for the full-text query, whose `LIMIT` counts the rows that are left after
@@ -238,15 +258,37 @@ impl DocumentScope {
         &self,
         first: usize,
         min_quality: f32,
-    ) -> (String, Vec<rusqlite::types::Value>) {
-        let mut binds = vec![rusqlite::types::Value::Text(self.ids_json.clone())];
+    ) -> Result<(String, Vec<rusqlite::types::Value>)> {
+        let mut binds = vec![json_ids(&self.ids)?];
         let mut sql = format!(" AND +c.document_id IN (SELECT value FROM json_each(?{first}))");
         if min_quality > 0.0 {
             sql.push_str(&format!(" AND c.quality_score >= ?{}", first + 1));
             binds.push(rusqlite::types::Value::Real(f64::from(min_quality)));
         }
-        (sql, binds)
+        Ok((sql, binds))
     }
+}
+
+/// One KNN, as [`Database::fetch_vec_page`] is asked for it.
+struct VecPageRequest<'a> {
+    /// The `k` of the KNN: how many of the nearest chunks it picks. At most
+    /// [`VEC_KNN_MAX_K`].
+    fetch_k: u32,
+    /// Reading stops once this many rows have been kept.
+    limit: u32,
+    filters: &'a SearchFilters<'a>,
+    /// Chunks dropped from the rows of the KNN, and counted
+    /// ([`VecPage::dropped_by_exclusion`]).
+    excluded: &'a HashSet<i64>,
+    /// The documents the KNN chooses among, when they are not all of them.
+    scope: Option<&'a DocumentScope>,
+    /// Chunks the KNN does not choose at all. A part of the condition a scope adds, so they
+    /// need one.
+    visited: &'a HashSet<i64>,
+    /// Of the `fetch_k` nearest chunks, keep the nearest one of each document. It is done
+    /// in SQL, on the ids alone (see [`Database::fetch_vec_page`]), and needs a scope too:
+    /// the field filters of a search without one name a table that statement joins later.
+    one_per_document: bool,
 }
 
 /// [`Database::fetch_vec_page`] が KNN 1 回から持ち帰るもの。
@@ -376,7 +418,7 @@ impl Database {
         // `Config::validate()` 唯一 (D-2 / E-2)。
         // A scope already holds the `fields` / `fields_not` filters.
         let (pred, pred_binds) = match scope {
-            Some(scope) => scope.fts_predicate(6, filters.min_quality),
+            Some(scope) => scope.fts_predicate(6, filters.min_quality)?,
             None => field_predicates(6, filters.fields, filters.fields_not),
         };
         let sql = format!(
@@ -607,6 +649,19 @@ impl Database {
     /// ([`SearchFilters::has_scope`]) and the search is about every document.
     ///
     /// Read once per search, inside [`Self::leg_snapshot`], and given to every leg.
+    fn resolve_scope(&self, filters: &SearchFilters<'_>) -> Result<Option<DocumentScope>> {
+        if !filters.has_scope() {
+            return Ok(None);
+        }
+        Ok(Some(self.read_scope(filters, &HashSet::new())?))
+    }
+
+    /// The documents `filters` lets through, without those whose path is in `left_out`.
+    ///
+    /// Always a scope, also when no filter decides about documents: a connection graph
+    /// ([`crate::graph`]) leaves out its start document whatever else it is asked, and reads
+    /// this once per walk. A search goes through [`Self::resolve_scope`].
+    ///
     /// [`document_passes`] and [`tags_pass`] decide here as they do for the rows of a leg.
     /// `fields` / `fields_not` are part of the statement, so a leg that has a scope does not
     /// apply them again.
@@ -615,10 +670,11 @@ impl Database {
     /// filters let through. It is the counting reader
     /// ([`Self::parse_tags_json_recording`]) because a document whose tags are malformed is
     /// outside every tag filter: no leg reads it, so nothing else would count it.
-    fn resolve_scope(&self, filters: &SearchFilters<'_>) -> Result<Option<DocumentScope>> {
-        if !filters.has_scope() {
-            return Ok(None);
-        }
+    pub(crate) fn read_scope(
+        &self,
+        filters: &SearchFilters<'_>,
+        left_out: &HashSet<String>,
+    ) -> Result<DocumentScope> {
         self.refuse_field_filters_while_pending(filters.fields, filters.fields_not)?;
         let by_tags = !filters.tags_any.is_empty() || !filters.tags_all.is_empty();
         let (pred, binds) = field_predicates(1, filters.fields, filters.fields_not);
@@ -630,21 +686,21 @@ impl Database {
         let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
         let mut ids: Vec<i64> = Vec::new();
         while let Some(row) = rows.next()? {
-            let inside = document_passes(
-                filters,
-                row.get_ref(1)?.as_str()?,         // path
-                row.get_ref(3)?.as_str_or_null()?, // category
-                row.get_ref(2)?.as_str_or_null()?, // topic
-                row.get_ref(5)?.as_str_or_null()?, // date
-            ) && (!by_tags
-                || tags_pass(filters, &self.parse_tags_json_recording(row.get(4)?)));
+            let path = row.get_ref(1)?.as_str()?;
+            let inside = !left_out.contains(path)
+                && document_passes(
+                    filters,
+                    path,
+                    row.get_ref(3)?.as_str_or_null()?, // category
+                    row.get_ref(2)?.as_str_or_null()?, // topic
+                    row.get_ref(5)?.as_str_or_null()?, // date
+                )
+                && (!by_tags || tags_pass(filters, &self.parse_tags_json_recording(row.get(4)?)));
             if inside {
                 ids.push(row.get(0)?);
             }
         }
-        Ok(Some(DocumentScope {
-            ids_json: serde_json::to_string(&ids)?,
-        }))
+        Ok(DocumentScope { ids })
     }
 
     /// The read snapshot the statements of one search's legs run inside, or `None` when
@@ -726,7 +782,7 @@ impl Database {
     /// Here rather than in the CLI arm or the MCP tool body, and in **both legs**
     /// rather than only where the hybrid search joins them: the refusal has one
     /// implementation, called from the three places that build the field predicate
-    /// ([`Database::resolve_scope`] and the bodies of
+    /// ([`Database::read_scope`] and the bodies of
     /// [`Database::search_vec_candidates_excluding`] and
     /// [`Database::search_fts_candidates_parsed`]), so no entry point can reach the
     /// predicate around it -- `groove search`, the MCP `search` tool, `eval`, `tune`,
@@ -819,7 +875,7 @@ impl Database {
     /// 文書を選ぶ filter (category / topic / path_globs / tags / date) があれば、KNN は
     /// その文書の chunk の中だけで近い順を決める ([`DocumentScope`])。それ以外の filter が
     /// 行を落とす分は、[`FILTER_OVERFETCH_FACTOR`] 倍 ([`FILTER_OVERFETCH_CAP`] 上限) を
-    /// 取って補う。Connection Graph ([`crate::graph`]) でも利用する。
+    /// 取って補う。Connection Graph ([`crate::graph`]) は [`Self::nearest_unvisited`] を使う。
     pub(crate) fn search_vec_candidates(
         &self,
         query_embedding: &[f32],
@@ -956,8 +1012,18 @@ impl Database {
         };
 
         loop {
-            let page =
-                self.fetch_vec_page(&embedding_json, fetch_k, limit, filters, excluded, scope)?;
+            let page = self.fetch_vec_page(
+                &embedding_json,
+                &VecPageRequest {
+                    fetch_k,
+                    limit,
+                    filters,
+                    excluded,
+                    scope,
+                    visited: &HashSet::new(),
+                    one_per_document: false,
+                },
+            )?;
             // (local Codex on PR #291 after round 13) Under a field filter without a scope
             // neither of the two "widening will not help" signals holds: `rows_seen` counts
             // rows the SQL predicate let through (round 1), and `dropped_by_exclusion == 0`
@@ -978,11 +1044,58 @@ impl Database {
         }
     }
 
+    /// The chunks a connection graph ([`crate::graph`]) may add next to one of its nodes:
+    /// the `limit` nearest to `query_embedding` in `scope` that are not `visited`, nearest
+    /// first. With `one_per_document`, at most one chunk of each document, its nearest.
+    ///
+    /// `scope` is what [`Self::read_scope`] returned for the same `filters`. Documents
+    /// outside it, visited chunks and low-quality ones are left out before the KNN picks, so
+    /// none of them takes a place (kuriya 1326), and `limit` rows are all there is to ask for.
+    ///
+    /// **Exactly one KNN per call**: the graph counts its calls against the node budget.
+    /// Under `one_per_document` one document can own any number of the nearest chunks, and
+    /// how many is not known beforehand. So the KNN picks as many as it can
+    /// ([`VEC_KNN_MAX_K`]) instead of asking again. When a few documents own all of those,
+    /// fewer than `limit` come back.
+    pub(crate) fn nearest_unvisited(
+        &self,
+        query_embedding: &[f32],
+        limit: u32,
+        one_per_document: bool,
+        filters: &SearchFilters<'_>,
+        scope: &DocumentScope,
+        visited: &HashSet<i64>,
+    ) -> Result<Vec<(i64, SearchResult)>> {
+        let page = self.fetch_vec_page(
+            &serde_json::to_string(query_embedding)?,
+            &VecPageRequest {
+                fetch_k: if one_per_document {
+                    VEC_KNN_MAX_K
+                } else {
+                    limit.min(VEC_KNN_MAX_K)
+                },
+                limit,
+                filters,
+                excluded: &HashSet::new(),
+                scope: Some(scope),
+                visited,
+                one_per_document,
+            },
+        )?;
+        Ok(page.hits)
+    }
+
     /// KNN を 1 回だけ引き、行ごとの連言 (filter 群 → 除外) を通したものを返す。
     ///
-    /// `scope` があれば KNN はその文書の chunk の中だけで行い、`min_quality` も KNN の前に
-    /// 効く ([`DocumentScope::knn_predicate`])。`fields` / `fields_not` は scope に入っている
-    /// ので、ここでは足さない。Rust 側の filter は控えとしてそのまま残す。
+    /// `scope` があれば KNN はその文書の chunk の中だけで行い、`min_quality` と `visited` も
+    /// KNN の前に効く ([`DocumentScope::knn_predicate`])。`fields` / `fields_not` は scope に
+    /// 入っているので、ここでは足さない。Rust 側の filter は控えとしてそのまま残す。
+    ///
+    /// **`one_per_document` を SQL の中で決めるのは、KNN の行がすべて並べ替えを通るため**:
+    /// `vec0` は行が距離順であることを SQLite に伝えないので、`ORDER BY v.distance` は
+    /// `fetch_k` 行ぶんの全列を並べ終えてから最初の 1 行を返す。Rust 側で同じ文書の行を
+    /// 読み飛ばす形では早くやめても節約にならず、捨てる chunk の本文まで並べ替えに載る。
+    /// 先に id と距離だけで文書ごとの 1 件を選び、本文は残った `limit` 行の分だけ読む。
     ///
     /// [`VecPage::rows_seen`] が `fetch_k` に満たなければ、探す範囲 (scope、無ければ corpus) を
     /// 読み切ったということなので、呼び出し側はそこで再取得をやめる — ただし scope なしで
@@ -1001,35 +1114,71 @@ impl Database {
     fn fetch_vec_page(
         &self,
         embedding_json: &str,
-        fetch_k: u32,
-        limit: u32,
-        filters: &SearchFilters<'_>,
-        excluded: &HashSet<i64>,
-        scope: Option<&DocumentScope>,
+        request: &VecPageRequest<'_>,
     ) -> Result<VecPage> {
+        let &VecPageRequest {
+            fetch_k,
+            limit,
+            filters,
+            excluded,
+            scope,
+            visited,
+            one_per_document,
+        } = request;
+        debug_assert!(
+            scope.is_some() || (visited.is_empty() && !one_per_document),
+            "the walk's two conditions are only written for a scope"
+        );
         let (pred, pred_binds) = match scope {
-            Some(scope) => scope.knn_predicate(3, filters.min_quality),
+            Some(scope) => scope.knn_predicate(3, filters.min_quality, visited)?,
             None => field_predicates(3, filters.fields, filters.fields_not),
         };
-        let sql = format!(
-            "SELECT v.chunk_id, v.distance,
-                   c.content, c.heading, c.quality_score, c.document_id,
-                   d.path, d.title, d.topic, d.date, d.category, d.tags, c.context_text,
-                   c.start_line, c.end_line, c.symbol_kind, c.table_rows
-            FROM vec_chunks v
-            JOIN chunks c ON c.id = v.chunk_id
-            JOIN documents d ON d.id = c.document_id
-            WHERE v.embedding MATCH ?1 AND k = ?2{pred}
-            ORDER BY v.distance"
-        );
-        #[cfg(test)]
-        VEC_KNN_ATTEMPTS.with(|c| c.set(c.get() + 1));
-        let mut stmt = self.conn.prepare(&sql)?;
         let mut binds: Vec<rusqlite::types::Value> = vec![
             rusqlite::types::Value::Text(embedding_json.to_string()),
             rusqlite::types::Value::Integer(i64::from(fetch_k)),
         ];
         binds.extend(pred_binds);
+        let columns = "v.chunk_id, v.distance,
+                   c.content, c.heading, c.quality_score, c.document_id,
+                   d.path, d.title, d.topic, d.date, d.category, d.tags, c.context_text,
+                   c.start_line, c.end_line, c.symbol_kind, c.table_rows";
+        let sql = if one_per_document {
+            binds.push(rusqlite::types::Value::Integer(i64::from(limit)));
+            format!(
+                "SELECT {columns}
+            FROM (
+              SELECT chunk_id, distance
+              FROM (
+                SELECT v.chunk_id, v.distance,
+                       row_number() OVER (
+                         PARTITION BY o.document_id ORDER BY v.distance, v.chunk_id
+                       ) AS nth
+                FROM vec_chunks v
+                JOIN chunks o ON o.id = v.chunk_id
+                WHERE v.embedding MATCH ?1 AND k = ?2{pred}
+              )
+              WHERE nth = 1
+              ORDER BY distance, chunk_id
+              LIMIT ?{}
+            ) v
+            JOIN chunks c ON c.id = v.chunk_id
+            JOIN documents d ON d.id = c.document_id
+            ORDER BY v.distance, v.chunk_id",
+                binds.len()
+            )
+        } else {
+            format!(
+                "SELECT {columns}
+            FROM vec_chunks v
+            JOIN chunks c ON c.id = v.chunk_id
+            JOIN documents d ON d.id = c.document_id
+            WHERE v.embedding MATCH ?1 AND k = ?2{pred}
+            ORDER BY v.distance"
+            )
+        };
+        #[cfg(test)]
+        VEC_KNN_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |row| {
             let chunk_id: i64 = row.get(0)?;
             let distance: f32 = row.get(1)?;
@@ -1056,13 +1205,14 @@ impl Database {
             ))
         })?;
 
-        // 事前確保は **SQL に渡した `fetch_k`** を基準にする。`limit` は
-        // 呼び出し側で cap されない値が来うるため、これを直接使うと
+        // 事前確保は **SQL に渡した `fetch_k`** で抑える。`limit` は
+        // 呼び出し側で cap されない値が来うるため、これだけを使うと
         // `Vec::with_capacity(u32::MAX)` = allocation abort になる
         // (full-audit 2026-07-26 AU-01: 実機で 927 GB 確保を試みて即死)。
         // `fetch_k` は呼び出し側で `VEC_KNN_MAX_K` に clamp 済みなので、再取得で
-        // 倍にしていってもここは 4096 要素で頭打ちになる。
-        let mut out = Vec::with_capacity(fetch_k.min(FILTER_OVERFETCH_CAP) as usize);
+        // 倍にしていってもここは 4096 要素で頭打ちになる。残すのは `limit` 件までなので、
+        // `one_per_document` のように `fetch_k` だけが大きい時は `limit` の方が効く。
+        let mut out = Vec::with_capacity(fetch_k.min(limit) as usize);
         let mut rows_seen = 0usize;
         let mut dropped_by_exclusion = 0usize;
         for row in rows {

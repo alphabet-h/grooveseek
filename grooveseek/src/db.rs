@@ -78,12 +78,13 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-// KNN queries issued by `Database::search_vec_candidates_excluding` on the
-// current thread — *attempts*, not calls: an exclusion that empties the
-// over-fetch makes it widen `k` and ask again, and so does a field filter
-// without a scope. "Asked once" against "asked twice" is what tells the
-// re-fetch loop from a single fetch, and a document filter that goes into the
-// KNN from one that is worked around by widening.
+// KNN queries issued by `Database::search_vec_candidates_excluding` and
+// `Database::nearest_unvisited` on the current thread — *attempts*, not calls:
+// an exclusion that empties the over-fetch makes the first one widen `k` and ask
+// again, and so does a field filter without a scope. "Asked once" against "asked
+// twice" is what tells the re-fetch loop from a single fetch, and a document
+// filter that goes into the KNN from one that is worked around by widening. For
+// a connection graph it is the count `stats.knn_queries` has to agree with.
 //
 // Thread-local and reset-before-use for the same reasons as
 // `FTS_CANDIDATE_CALLS` above.
@@ -11176,5 +11177,153 @@ mod tests {
             db.conn.is_autocommit(),
             "the legs' snapshot ends with the legs"
         );
+    }
+
+    thread_local! {
+        /// Rows the KNN statements returned while [`count_traced_knn_rows`] was the trace.
+        static TRACED_KNN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_traced_knn_rows(evt: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Row(stmt) = evt
+            && stmt.sql().contains("FROM vec_chunks v")
+        {
+            TRACED_KNN_ROWS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    /// `one_per_document` lets the KNN pick thousands of chunks to find a few documents. The
+    /// document is chosen on the ids, before the chunk text is read: a row that reached
+    /// groove only to be skipped would have carried its text through the sort of the whole
+    /// KNN.
+    #[test]
+    fn one_chunk_per_document_reads_no_row_it_does_not_return() {
+        let mut db = db_with_a_crowd(CROWD, "2025-06-01");
+        db.conn
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_ROW,
+                Some(count_traced_knn_rows),
+            )
+            .unwrap();
+        let filters = SearchFilters::default();
+        let scope = db.read_scope(&filters, &HashSet::new()).unwrap();
+        for (limit, expected) in [
+            (1, vec!["big/crowd.md"]),
+            (5, vec!["big/crowd.md", "notes/wanted.md"]),
+        ] {
+            TRACED_KNN_ROWS.with(|c| c.set(0));
+            let hits = db
+                .nearest_unvisited(
+                    &dummy_embedding(0.5),
+                    limit,
+                    true,
+                    &filters,
+                    &scope,
+                    &HashSet::new(),
+                )
+                .unwrap();
+            assert_eq!(hit_paths(&hits), expected);
+            assert_eq!(
+                TRACED_KNN_ROWS.with(|c| c.get()),
+                expected.len(),
+                "limit {limit}"
+            );
+        }
+    }
+
+    /// The same nearest chunk whichever way it is asked for, and the distance that goes with
+    /// it: the statement that keeps one chunk per document has its own text.
+    #[test]
+    fn one_chunk_per_document_is_the_nearest_one_with_its_own_distance() {
+        let db = db_with_384();
+        // The nearer document comes second, so its chunks have the higher ids.
+        for (path, values) in [
+            ("a.md", [0.20_f32, 0.10, 0.45]),
+            ("b.md", [0.40, 0.49, 0.30]),
+        ] {
+            let id = add_document(&db, path, None, None, &[], None);
+            for (i, value) in values.into_iter().enumerate() {
+                db.insert_chunk(
+                    id,
+                    i as i32,
+                    None,
+                    None,
+                    &format!("{path} at {value}"),
+                    None,
+                    &dummy_embedding(value),
+                    1.0,
+                )
+                .unwrap();
+            }
+        }
+        let filters = SearchFilters::default();
+        let scope = db.read_scope(&filters, &HashSet::new()).unwrap();
+        let ask = |limit: u32, one_per_document: bool, visited: &HashSet<i64>| {
+            db.nearest_unvisited(
+                &dummy_embedding(0.5),
+                limit,
+                one_per_document,
+                &filters,
+                &scope,
+                visited,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(id, r)| (id, r.content, r.score))
+            .collect::<Vec<_>>()
+        };
+        fn texts(hits: &[(i64, String, f32)]) -> Vec<&str> {
+            hits.iter().map(|(_, text, _)| text.as_str()).collect()
+        }
+        let nothing = HashSet::new();
+
+        let one_each = ask(2, true, &nothing);
+        assert_eq!(texts(&one_each), ["b.md at 0.49", "a.md at 0.45"]);
+        assert_eq!(
+            one_each,
+            ask(2, false, &nothing),
+            "these two are the nearest chunks of all, so the other statement agrees"
+        );
+        assert_eq!(
+            ask(1, true, &nothing),
+            one_each[..1],
+            "a smaller limit keeps the nearer document, not the older one"
+        );
+
+        // Without its nearest chunk, a document stands with the next one.
+        let visited = HashSet::from([one_each[0].0]);
+        assert_eq!(
+            texts(&ask(2, true, &visited)),
+            ["a.md at 0.45", "b.md at 0.4"]
+        );
+    }
+
+    /// The documents a walk may reach are read once for the whole walk, not per expansion.
+    #[test]
+    fn a_connection_graph_reads_its_documents_once() {
+        let mut db = db_with_a_crowd(CROWD, "2025-06-01");
+        start_tracing(&mut db);
+        for dedup_by_path in [false, true] {
+            let g = crate::graph::build_connection_graph(
+                &db,
+                "big/crowd.md",
+                &crate::graph::GraphOptions {
+                    min_similarity: 0.0,
+                    dedup_by_path,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(g.stats.knn_queries > 1);
+            let traced = take_traced_statements();
+            assert_eq!(
+                traced
+                    .iter()
+                    .filter(|s| s.contains("FROM documents d"))
+                    .count(),
+                1,
+                "{traced:?}"
+            );
+        }
     }
 }

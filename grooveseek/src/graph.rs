@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::db::{Database, SearchResult};
+use crate::db::{Database, SearchFilters, SearchResult};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -176,6 +176,10 @@ pub const MAX_SEED_CHUNKS_CEILING: u32 = 1000;
 /// — 天井での実行は 2,000 ノード / 約 59 秒 / `truncated: true` になる。
 /// **2,000 ノードを超える結果は誰にも取得できない**、が意図した capability の
 /// 縮小。
+///
+/// 上の数はすべて kuriya 1326 より前の実測で、測り直していない。当時の KNN は起点文書や
+/// 既出の chunk を後から捨てていたので、今は同じ要求でも 1 回の展開で採用できる候補が
+/// 増えうる (上限と `knn_queries <= total_nodes` は変わらない)。
 pub const DEFAULT_MAX_NODES: u32 = 100;
 pub const MAX_NODES_CEILING: u32 = 2000;
 
@@ -323,8 +327,8 @@ pub struct ConnectionGraph {
 /// どの provider も単位ベクトルを格納する (FastEmbed は crate 内で、
 /// openai-compatible は groove が受信時に L2 正規化する — AW-12) ため、正規化ベクトル
 /// a, b 間の L2^2 と cos sim は `cos = 1 - l2^2 / 2` の関係にある。
-/// `search_vec_candidates` が返す `SearchResult.score` は
-/// `vec_chunks.v.distance` そのもの (L2 distance) なので、ここで近似変換する。
+/// [`Database::nearest_unvisited`] が返す [`SearchResult::score`] は
+/// `vec_chunks` の `distance` そのもの (L2 distance) なので、ここで近似変換する。
 ///
 /// AW-12 より前の groove が、単位長でないベクトルを返す endpoint で作った index
 /// には正規化されていない embedding が入っている。その場合も近傍ランク付けには
@@ -504,7 +508,8 @@ pub fn build_connection_graph(
 
     let mut visited: HashSet<i64> = HashSet::new();
     // 起点 path と exclude_paths、dedup_by_path=true の場合の「既出 path」を
-    // 1 つの HashSet で管理する (O(1) 検索)。
+    // 1 つの HashSet で管理する (O(1) 検索)。KNN の前に外すのは下の `scope` で、
+    // こちらはそれを作る材料と、採用直前の控えの確認に使う。
     let mut visited_paths: HashSet<String> = HashSet::new();
     visited_paths.insert(start_path.to_string());
     for p in &opts.exclude_paths {
@@ -607,6 +612,17 @@ pub fn build_connection_graph(
         });
     }
 
+    // この探索がまだ辿り着ける文書 (kuriya 1326)。起点と `exclude_paths` と category /
+    // topic の外は、近い順を決める**前**に外す。KNN の後で捨てると、片どうしが近い起点文書が
+    // 枠を全部埋め、隣の文書が 1 つも返らない。読むのは探索ごとに 1 回だけ。
+    let filters = SearchFilters {
+        category: opts.category.as_deref(),
+        topic: opts.topic.as_deref(),
+        min_quality: opts.min_quality,
+        ..Default::default()
+    };
+    let mut scope = db.read_scope(&filters, &visited_paths)?;
+
     while let Some((parent_id, embedding, current_depth)) = queue.pop_front() {
         if current_depth >= opts.depth {
             continue;
@@ -627,18 +643,17 @@ pub fn build_connection_graph(
             continue;
         }
 
-        // 少し余分に取って visited / min_similarity で刈り込む。
-        let fetch_k = opts.fan_out.saturating_mul(2).max(opts.fan_out);
+        // 採用できないものは `min_similarity` 未満を除いて KNN の前に外れているので、
+        // 余分に取る必要は無い。足りなければ、それは本当に近傍が足りない
+        // (`dedup_by_path` の例外は `nearest_unvisited` の doc)。
         let candidates = db
-            .search_vec_candidates(
+            .nearest_unvisited(
                 &embedding,
-                fetch_k,
-                &crate::db::SearchFilters {
-                    category: opts.category.as_deref(),
-                    topic: opts.topic.as_deref(),
-                    min_quality: opts.min_quality,
-                    ..Default::default()
-                },
+                opts.fan_out,
+                opts.dedup_by_path,
+                &filters,
+                &scope,
+                &visited,
             )
             .with_context(|| format!("knn failed at depth {current_depth}"))?;
         knn_queries += 1;
@@ -648,6 +663,8 @@ pub fn build_connection_graph(
             if added >= opts.fan_out {
                 break;
             }
+            // この 2 つは控え。探索全体を 1 つの transaction で囲んではいないので、索引が
+            // 途中で書き換わっても、既出の chunk や外した path をノードにしない。
             if visited.contains(&chunk_id) {
                 continue;
             }
@@ -676,6 +693,7 @@ pub fn build_connection_graph(
             visited.insert(chunk_id);
             if opts.dedup_by_path {
                 visited_paths.insert(r.path.clone());
+                scope.remove(r.document_id);
             }
             let Some(next_embedding) = db.get_chunk_embedding(chunk_id)? else {
                 // vec_chunks に存在しない chunk_id は稀 (一貫性破壊) なのでスキップ
@@ -1880,6 +1898,414 @@ mod tests {
                 proptest::prop_assert_eq!(clamp_max_nodes(n), n);
                 proptest::prop_assert_eq!(clamp_max_seed_chunks(n), n);
             }
+        }
+    }
+
+    // =======================================================================
+    // kuriya 1326: what the walk may not add must not take the places
+    // =======================================================================
+
+    /// The `fan_out` of the tests below.
+    const FAN_OUT: u32 = 5;
+
+    /// More chunks than a KNN of twice [`FAN_OUT`] returns. A document of this many chunks,
+    /// all nearer to the start than the neighbour the test is about, fills every place of a
+    /// walk that drops them only after the KNN.
+    const CROWD: usize = 2 * FAN_OUT as usize + 2;
+
+    /// Everything a walk needs to reach a far neighbour in one step.
+    fn one_step() -> GraphOptions {
+        GraphOptions {
+            depth: 1,
+            fan_out: FAN_OUT,
+            min_similarity: 0.0,
+            ..Default::default()
+        }
+    }
+
+    /// The documents of the nodes that are not seeds, in node order.
+    fn connected_paths(g: &ConnectionGraph) -> Vec<&str> {
+        g.nodes
+            .iter()
+            .filter(|n| n.depth > 0)
+            .map(|n| n.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_crowded_start_document_still_finds_its_neighbour() {
+        let db = setup_db();
+        insert_doc_with_n_chunks(&db, "start.md", CROWD, 0.10, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.20);
+
+        for seed_strategy in [SeedStrategy::AllChunks, SeedStrategy::Centroid] {
+            for max_seed_chunks in [1, DEFAULT_MAX_SEED_CHUNKS] {
+                let case = format!("{seed_strategy:?}, max_seed_chunks {max_seed_chunks}");
+                let g = build_connection_graph(
+                    &db,
+                    "start.md",
+                    &GraphOptions {
+                        seed_strategy,
+                        max_seed_chunks,
+                        ..one_step()
+                    },
+                )
+                .unwrap();
+
+                assert_eq!(connected_paths(&g), ["near.md"], "{case}");
+                // The start document was cut in one of the two cases, and that is all there
+                // is to say: no neighbour was lost.
+                let expected = if max_seed_chunks == 1 {
+                    vec![TruncationReason::SeedChunks]
+                } else {
+                    vec![]
+                };
+                assert_eq!(reasons(&g), expected, "{case}");
+                assert_eq!(g.truncated, !expected.is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_crowded_excluded_document_does_not_hide_a_neighbour() {
+        let db = setup_db();
+        insert_doc_with_chunk(&db, "start.md", "s", "s body", 0.10);
+        insert_doc_with_n_chunks(&db, "blocked.md", CROWD, 0.11, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.20);
+
+        let g = build_connection_graph(
+            &db,
+            "start.md",
+            &GraphOptions {
+                exclude_paths: vec!["blocked.md".to_string()],
+                ..one_step()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(connected_paths(&g), ["near.md"]);
+        assert!(!g.truncated, "nothing was lost: {:?}", g.truncation);
+    }
+
+    #[test]
+    fn dedup_by_path_reaches_the_second_document() {
+        let db = setup_db();
+        insert_doc_with_chunk(&db, "start.md", "s", "s body", 0.10);
+        insert_doc_with_n_chunks(&db, "crowd.md", CROWD, 0.11, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.20);
+
+        let g = build_connection_graph(
+            &db,
+            "start.md",
+            &GraphOptions {
+                dedup_by_path: true,
+                ..one_step()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            connected_paths(&g),
+            ["crowd.md", "near.md"],
+            "both documents, one node each"
+        );
+        assert_eq!(
+            g.nodes[1].snippet, "chunk 0 of crowd.md",
+            "a document is represented by its nearest chunk"
+        );
+    }
+
+    #[test]
+    fn chunks_already_in_the_graph_do_not_take_the_places() {
+        let db = setup_db();
+        insert_doc_with_chunk(&db, "start.md", "s", "s body", 0.10);
+        insert_doc_with_n_chunks(&db, "second.md", 2, 0.11, 0.0001);
+        insert_doc_with_chunk(&db, "third.md", "t", "third body", 0.20);
+
+        // The first step takes both chunks of second.md. Seen from either of them, those
+        // two are the nearest chunks of all, and exactly `fan_out` many.
+        let g = build_connection_graph(
+            &db,
+            "start.md",
+            &GraphOptions {
+                depth: 2,
+                fan_out: 2,
+                ..one_step()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(connected_paths(&g), ["second.md", "second.md", "third.md"]);
+        assert_eq!(g.nodes[3].depth, 2, "third.md is one step past second.md");
+        assert!(!g.truncated, "nothing was lost: {:?}", g.truncation);
+    }
+
+    /// The same for a whole document: under `dedup_by_path` the chunks of second.md that are
+    /// not in the graph have no way in either, and must not stand before third.md.
+    #[test]
+    fn documents_already_in_the_graph_do_not_take_the_places_under_dedup() {
+        let db = setup_db();
+        insert_doc_with_chunk(&db, "start.md", "s", "s body", 0.10);
+        insert_doc_with_n_chunks(&db, "second.md", 2, 0.11, 0.0001);
+        insert_doc_with_chunk(&db, "third.md", "t", "third body", 0.20);
+
+        let g = build_connection_graph(
+            &db,
+            "start.md",
+            &GraphOptions {
+                depth: 2,
+                fan_out: 1,
+                dedup_by_path: true,
+                ..one_step()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(connected_paths(&g), ["second.md", "third.md"]);
+        assert_eq!(g.nodes[2].depth, 2, "third.md is one step past second.md");
+    }
+
+    #[test]
+    fn min_similarity_still_cuts_off_behind_a_crowded_start_document() {
+        let db = setup_db();
+        insert_doc_with_n_chunks(&db, "start.md", CROWD, 0.10, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.11);
+        insert_doc_with_chunk(&db, "far.md", "f", "far body", 0.50);
+
+        for dedup_by_path in [false, true] {
+            let connected = |min_similarity: f32| {
+                let g = build_connection_graph(
+                    &db,
+                    "start.md",
+                    &GraphOptions {
+                        min_similarity,
+                        dedup_by_path,
+                        ..one_step()
+                    },
+                )
+                .unwrap();
+                connected_paths(&g)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(connected(0.9), ["near.md"], "dedup {dedup_by_path}");
+            assert_eq!(
+                connected(0.0),
+                ["near.md", "far.md"],
+                "dedup {dedup_by_path}: far.md is within reach, only not similar enough"
+            );
+        }
+    }
+
+    /// The filters on the candidates decide before the KNN as well: a crowd they reject does
+    /// not hide the neighbour behind it.
+    #[test]
+    fn a_crowd_the_filters_reject_does_not_hide_a_neighbour() {
+        let db = setup_db();
+        insert_doc_with_chunk(&db, "start.md", "s", "s body", 0.10);
+        let add = |path: &str, tag: &str, n: usize, base: f32, quality: f32| {
+            let doc_id = db
+                .upsert_document(
+                    path,
+                    Some(path),
+                    Some(tag), // topic
+                    Some(tag), // category
+                    None,
+                    &[],
+                    None,
+                    &format!("h-{path}"),
+                    0,
+                )
+                .unwrap();
+            for i in 0..n {
+                db.insert_chunk(
+                    doc_id,
+                    i as i32,
+                    None,
+                    None,
+                    &format!("chunk {i} of {path}"),
+                    None,
+                    &dummy_embedding(base + 0.0001 * i as f32),
+                    quality,
+                )
+                .unwrap();
+            }
+        };
+        add("poor.md", "wanted", CROWD, 0.11, 0.1);
+        add("other.md", "other", CROWD, 0.12, 1.0);
+        add("near.md", "wanted", 1, 0.20, 1.0);
+
+        let wanted = Some("wanted".to_string());
+        for dedup_by_path in [false, true] {
+            for (name, category, topic) in [
+                ("category", wanted.clone(), None),
+                ("topic", None, wanted.clone()),
+            ] {
+                let g = build_connection_graph(
+                    &db,
+                    "start.md",
+                    &GraphOptions {
+                        category,
+                        topic,
+                        dedup_by_path,
+                        ..one_step()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    connected_paths(&g),
+                    ["near.md"],
+                    "{name}, dedup {dedup_by_path}: other.md is outside it, poor.md is below \
+                     min_quality"
+                );
+            }
+        }
+    }
+
+    /// Each expansion is one KNN, whatever it has to leave out and however few documents it
+    /// can find. Asking again for the missing ones would break the bound `max_nodes` puts on
+    /// the queries.
+    #[test]
+    fn each_expansion_runs_one_knn() {
+        let db = setup_db();
+        insert_doc_with_n_chunks(&db, "start.md", CROWD, 0.10, 0.0001);
+        insert_doc_with_n_chunks(&db, "crowd.md", CROWD, 0.11, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.20);
+
+        for dedup_by_path in [false, true] {
+            // The larger budget lets the walk end by itself.
+            for max_nodes in [CROWD as u32 + 1, 100] {
+                let case = format!("dedup {dedup_by_path}, max_nodes {max_nodes}");
+                crate::db::VEC_KNN_ATTEMPTS.with(|c| c.set(0));
+                let g = build_connection_graph(
+                    &db,
+                    "start.md",
+                    &GraphOptions {
+                        depth: MAX_DEPTH,
+                        max_nodes,
+                        dedup_by_path,
+                        ..one_step()
+                    },
+                )
+                .unwrap();
+                let attempts = crate::db::VEC_KNN_ATTEMPTS.with(|c| c.get());
+
+                assert_budget_invariants(&g, max_nodes);
+                assert_eq!(attempts, g.stats.knn_queries as usize, "{case}");
+                if max_nodes == 100 {
+                    let within_depth = g.nodes.iter().filter(|n| n.depth < MAX_DEPTH).count();
+                    assert_eq!(attempts, within_depth, "{case}: one per expanded node");
+                    assert!(!g.truncated, "{case}: {:?}", g.truncation);
+                }
+            }
+        }
+    }
+
+    /// Filling the budget is a loss only if something acceptable was refused. Behind the last
+    /// accepted neighbour there is one more candidate here, but `min_similarity` turns it
+    /// away, and the chunks of the start document were never candidates.
+    #[test]
+    fn a_crowded_start_document_that_fills_the_budget_exactly_is_not_truncation() {
+        // A centroid is scaled to unit length, which is 0.051 in each of 384 places.
+        let db = setup_db();
+        insert_doc_with_n_chunks(&db, "start.md", CROWD, 0.051, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.06);
+        insert_doc_with_chunk(&db, "far.md", "f", "far body", 0.50);
+
+        for dedup_by_path in [false, true] {
+            // One centroid node and one neighbour.
+            let opts = GraphOptions {
+                seed_strategy: SeedStrategy::Centroid,
+                min_similarity: 0.9,
+                max_nodes: 2,
+                dedup_by_path,
+                ..one_step()
+            };
+            let g = build_connection_graph(&db, "start.md", &opts).unwrap();
+            assert_eq!(connected_paths(&g), ["near.md"], "dedup {dedup_by_path}");
+            assert!(
+                !g.truncated,
+                "dedup {dedup_by_path}: nothing was lost: {:?}",
+                g.truncation
+            );
+
+            // Control: far.md is acceptable now, and there is no node left for it.
+            let g = build_connection_graph(
+                &db,
+                "start.md",
+                &GraphOptions {
+                    min_similarity: 0.0,
+                    ..opts
+                },
+            )
+            .unwrap();
+            assert_eq!(connected_paths(&g), ["near.md"], "dedup {dedup_by_path}");
+            assert_eq!(
+                reasons(&g),
+                [TruncationReason::NodeBudget],
+                "dedup {dedup_by_path}"
+            );
+        }
+    }
+
+    /// More documents at one distance than a step may take: which of them it takes must not
+    /// depend on anything but the index. The ids that go into the KNN come out of hash sets,
+    /// and those are ordered differently each time.
+    #[test]
+    fn equal_distances_give_the_same_walk_every_time() {
+        let db = setup_db();
+        insert_doc_with_chunk(&db, "start.md", "s", "s body", 0.10);
+        for i in 0..CROWD {
+            insert_doc_with_n_chunks(&db, &format!("n{i}.md"), 2, 0.11, 0.0);
+        }
+
+        for dedup_by_path in [false, true] {
+            let walk = || {
+                let g = build_connection_graph(
+                    &db,
+                    "start.md",
+                    &GraphOptions {
+                        depth: 2,
+                        dedup_by_path,
+                        ..one_step()
+                    },
+                )
+                .unwrap();
+                g.nodes
+                    .iter()
+                    .map(|n| (n.parent_id, n.chunk_id))
+                    .collect::<Vec<_>>()
+            };
+            let first = walk();
+            assert!(first.len() > FAN_OUT as usize, "{first:?}");
+            for _ in 0..4 {
+                assert_eq!(walk(), first, "dedup {dedup_by_path}");
+            }
+        }
+    }
+
+    /// The command line and the MCP tool stop at [`MAX_FAN_OUT`]; a caller of this function
+    /// need not. sqlite-vec refuses a `k` above its own ceiling, so a larger `fan_out` finds
+    /// what there is instead of failing.
+    #[test]
+    fn a_fan_out_above_the_knn_ceiling_is_not_an_error() {
+        let db = setup_db();
+        insert_doc_with_n_chunks(&db, "start.md", CROWD, 0.10, 0.0001);
+        insert_doc_with_chunk(&db, "near.md", "n", "neighbour body", 0.20);
+
+        for dedup_by_path in [false, true] {
+            let g = build_connection_graph(
+                &db,
+                "start.md",
+                &GraphOptions {
+                    fan_out: u32::MAX,
+                    dedup_by_path,
+                    ..one_step()
+                },
+            )
+            .unwrap();
+            assert_eq!(connected_paths(&g), ["near.md"], "dedup {dedup_by_path}");
         }
     }
 }
